@@ -12,6 +12,20 @@ Binary Ninja's entry point is usually the runtime's start code (`_start`, `mainC
 away and has a `sub_` name. Main Finder recognizes the call chain each runtime uses and points at the
 function at its end.
 
+## Installation
+
+- **Extension Manager:** `Plugins > Manage Extensions`, search for `Main Finder` and install it (once it is
+  listed there).
+- **Manually:** clone this repository into the Binary Ninja user plugin folder (`Plugins > Open Plugin
+  Folder...`) and restart Binary Ninja:
+
+  ```
+  git clone https://github.com/y637F9QQ2x/entry-finder
+  ```
+
+Requires Binary Ninja build 10601 or newer with Python 3. There are no Python dependencies outside the
+standard library.
+
 ## Quick start
 
 1. Open a binary and let the initial analysis finish (a search started earlier waits for it).
@@ -81,25 +95,30 @@ itself called `main` (`WinMain`, ...) is not followed into the function it forwa
 mode bits are removed from code pointers, and a missing function is created with the Thumb platform where
 needed. On 32-bit x86 the words of a data table passed to a call are read too (C++Builder's `MODULE_DATA`).
 
-## Commands
+## Usage
 
 All commands are in the plugin menu under **Main Finder**. The two "From Current Function" commands and
 **Annotate Current Function As...** work on the current function and are also offered in the right-click
 menu inside a function.
 
-- **Find main/WinMain/DllMain and Annotate**: searches from the entry point and annotates the results whose
-  confidence reaches the threshold (see the settings): name, prototype, comment and tag, as one undo step.
-- **Find main/WinMain/DllMain (Report Only)**: the same search; nothing in the view or its database changes.
-- **Find and Annotate From Current Function**: treats the current function as the start-up code (for
-  example when Binary Ninja's entry point is not the start code) and annotates like the first command.
-- **Find From Current Function (Report Only)**: the same, without changes, to check a guess first.
-- **Annotate Current Function As...**: asks for a kind (`main`, `WinMain`, `DllMain`, `DriverEntry`, ...)
-  and applies its name, prototype, comment and tag to the current function. Use it for a result listed
-  below the threshold or among the other candidates.
-- **Show Last Results**: shows the newest search of this view again, with the same layout as its report:
-  mode, where it started, the threshold split, notes and changes. Annotating searches are saved in the
-  database; report-only searches are kept for the current session only.
-- **Export Last Results as JSON...**: saves that search as an `entry-finder/2` JSON document.
+- **Plugins > Main Finder > Find main/WinMain/DllMain and Annotate**: searches from the entry point and
+  annotates the results whose confidence reaches the threshold (see the settings): name, prototype, comment and
+  tag, as one undo step.
+- **Plugins > Main Finder > Find main/WinMain/DllMain (Report Only)**: the same search; nothing in the view or
+  its database changes.
+- **Plugins > Main Finder > Find and Annotate From Current Function**: treats the current function as the
+  start-up code (for example when Binary Ninja's entry point is not the start code) and annotates like the
+  first command.
+- **Plugins > Main Finder > Find From Current Function (Report Only)**: the same, without changes, to check a
+  guess first.
+- **Plugins > Main Finder > Annotate Current Function As...**: asks for a kind (`main`, `WinMain`, `DllMain`,
+  `DriverEntry`, ...) and applies its name, prototype, comment and tag to the current function. Use it for a
+  result listed below the threshold or among the other candidates.
+- **Plugins > Main Finder > Show Last Results**: shows the newest search of this view again, with the same
+  layout as its report: mode, where it started, the threshold split, notes and changes. Annotating searches are
+  saved in the database; report-only searches are kept for the current session only.
+- **Plugins > Main Finder > Export Last Results as JSON...**: saves that search as an `entry-finder/2` JSON
+  document.
 
 A search runs as a cancellable background task. When Binary Ninja's initial analysis is still running it
 waits for it first. Only one search runs per view at a time. The Markdown report lists every result with
@@ -108,22 +127,24 @@ clickable addresses, its evidence and the alternatives, the results below the th
 
 ## Settings
 
-| Setting | Default | Meaning |
-|---|---|---|
-| `entry_finder.minConfidence` | 0.5 | Results below this confidence are reported but not annotated. |
-| `entry_finder.renameFunctions` | on | Rename found functions (`main`, `WinMain`, `DllMain`, `DriverEntry`, `main.main`, `rust_main`, ...). |
-| `entry_finder.applyPrototypes` | on | Set the documented prototype. |
-| `entry_finder.addComments` | on | Add a function comment with the evidence. |
-| `entry_finder.addTags` | on | Add a `Main Finder` function tag (listed in the Tags view). |
-| `entry_finder.navigateToResult` | on | Go to the program entry point after a search. |
-| `entry_finder.showReport` | on | Show the report after a search. |
+| Setting | Title | Default | Meaning |
+|---|---|---|---|
+| `entry_finder.minConfidence` | Minimum confidence | 0.5 | Results below this confidence are reported but not annotated. |
+| `entry_finder.renameFunctions` | Rename functions | on | Rename found functions (`main`, `WinMain`, `DllMain`, `DriverEntry`, `main.main`, `rust_main`, ...). |
+| `entry_finder.applyPrototypes` | Apply prototypes | on | Set the documented prototype. |
+| `entry_finder.addComments` | Add comments | on | Add a function comment with the evidence. |
+| `entry_finder.addTags` | Add tags | on | Add a `Main Finder` function tag (listed in the Tags view). |
+| `entry_finder.navigateToResult` | Go to the result | on | Go to the program entry point after a search. |
+| `entry_finder.showReport` | Show report | on | Show the report after a search. |
 
 ## What it changes
 
 Annotating commands change the view in a single undo step: the functions the search creates to follow the
 start-up code and the annotation itself. When nothing reaches the threshold, or the search is cancelled, that
-step is reverted, so the view is left as it was (the report says which functions were removed again).
-Report-only commands change nothing.
+step is reverted: the functions the search created are removed again (the report says which) and nothing is
+annotated. A search that finishes still saves its record in the database for **Show Last Results** (see
+Metadata below), also when it annotated nothing; a cancelled search saves nothing. Report-only commands change
+nothing.
 
 - **Names**: only functions with an analysis-generated name (`sub_401000`, or the name Binary Ninja gives an
   import thunk) are renamed. User, export and debug-information names are kept, and a name that another
@@ -141,8 +162,9 @@ Report-only commands change nothing.
 - **Functions**: when no function exists at a found address in executable memory, a user function is created;
   an annotating search also creates a user function where a code pointer it must follow has none (inside the
   same undo step, see above). Report-only searches note such places instead.
-- **Metadata**: annotating searches store their results in the view (`entry_finder.results`, an
-  `entry-finder/2` JSON document) for **Show Last Results**.
+- **Metadata**: annotating searches store their results in the view (`entry_finder.state`, an
+  `entry-finder/2` JSON document) for **Show Last Results**. Results that earlier versions stored under
+  `entry_finder.results` are still shown, and the next annotating search moves them to the new key.
 
 ## Scripting
 
@@ -187,8 +209,8 @@ JSON.
 - Delphi and C++Builder start-up code is recognized by name only (runtime-package and RTL DLL imports, map
   files, Delphi tools); a stripped program with a statically linked RTL is not. The C++Builder rules read the
   32-bit `MODULE_DATA` layout of `c0nt.asm` and need Binary Ninja to show the table as the argument of
-  `__startup` (the entry code reaches it with `push offset module_data; jmp __startup`); 64-bit C++Builder is
-  not covered.
+  `__startup` (the entry code pushes the table's address and jumps to `__startup`); 64-bit C++Builder is not
+  covered.
 - A C binary that statically links Rust code (and so contains its panic locations) and whose `main` makes a
   single call shaped exactly like rustc's would be read as Rust only if the data it passes also has the layout of
   a `dyn Fn` vtable: `f(&closure, &table, argc, argv, 0..3)` where `table` holds {0 or code, size, align, three
@@ -199,44 +221,84 @@ JSON.
   wrong for externally linked binaries; such results fail the address checks and are dropped.
 - Values Binary Ninja's MLIL does not express (computed function pointers, values stored in memory and read
   back) are unknown to the matcher.
-- The recognizers were written from the runtime sources listed in `entry_finder/core/crt_patterns.py` and are
-  tested against synthetic call chains and against views transcribed from Binary Ninja 6.0's analyses of real
-  binaries (`tests/real_views.py`, and `tests/real_toolchains.py`, whose start-up functions are Binary Ninja's
-  MLIL listings copied verbatim):
-  - Visual C++: CPython `python.exe` (x64 `/MD`), the `beep.sys` driver (WDK), the Vulkan loader
-    `vulkan-1.dll` (`/MT` DLL), ripgrep `rg.exe` (`/MT` with Rust), x86 `/MD` `main` and `WinMain`, an x64 Debug
-    build linked with `/INCREMENTAL` (ILT thunks), the Windows SDK's ARM64 `extidgen.exe` and its x86
-    `uuidgen.exe` (built against `msvcrt.dll`), the .NET Framework's x86 `aspnet_wp.exe` (Visual C++ 2005,
-    `msvcr80.dll`), and a clang-cl build;
-  - MinGW-w64 with UCRT (`odt2txt.exe`) and with msvcrt.dll, MSYS2 `ls.exe`;
-  - glibc from gcc and clang builds: x86-64 static, AArch64 static and PIE, ARMv7 Thumb-2 PIE and static, i386
-    PIE and MIPS (o32) PIE; musl static; uClibc-ng PIE and static; Android (bionic, NDK r27c) PIE and static;
-    FreeBSD 15.0 (`__libc_start1`) dynamic and static; stripped Rust release and debug builds on Linux;
-  - Mach-O headers (`LC_MAIN`, x86-64 and arm64) from clang and ld64.lld;
-  - Go: the pclntab and `moduledata` bytes of an externally linked (cgo) Go 1.26 binary, in every test run;
-    with `MAIN_FINDER_SAMPLES` also the whole GitHub CLI `gh.exe`.
+- The recognizers follow the runtime sources listed in `entry_finder/core/crt_patterns.py`. The tests check
+  them on synthetic call chains and on synthetic views that model, in the form Binary Ninja's MLIL takes, the
+  start-up code of each toolchain (`tests/toolchain_views.py`, `tests/toolchain_views_pe.py`):
+  - Visual C++ (x86, x64 and ARM64): `/MD` programs with `main`, `wmain` and `WinMain`, a `/MT` program with a
+    stripped Rust `main`, a `/MT` DLL, a WDK driver, a Debug build linked with `/INCREMENTAL` (ILT thunks), a
+    Visual C++ 2005 program (`msvcr80.dll`), a program built against `msvcrt.dll`, and a clang-cl build;
+  - MinGW-w64 with UCRT and with `msvcrt.dll`, and MSYS2;
+  - glibc (x86-64 and AArch64, static and PIE; ARMv7 Thumb-2, i386 and MIPS PIE), musl, uClibc-ng, Android
+    (bionic) and FreeBSD 14+, dynamic and static; stripped Rust release and debug builds on Linux;
+  - Go with cgo (a generated pclntab and `moduledata` whose text base differs from the text section), and
+    Mach-O `LC_MAIN` headers.
 
-  Not validated against real binaries: Mach-O with `LC_UNIXTHREAD` (crt1, macOS before 10.8; ld64.lld cannot
-  produce it), Delphi and C++Builder, D and Nim, the KMDF and UMDF stubs, and UEFI images; their rules follow
-  the runtime sources and synthetic tests only. The `dyn Fn` vtable the stripped Rust rules check follows rustc's
-  vtable layout (`compiler/rustc_middle/src/ty/vtable.rs`); the vtable words in the Linux Rust and `rg.exe` views
-  and the debug build's `lang_start` body were constructed from it, not copied from those binaries.
+  The addresses, names and data in these views are invented for the tests; the repository contains no binary
+  and nothing taken from one. During development the recognizers were also checked against Binary Ninja 6.0's
+  analyses of programs built with these toolchains; those analyses are not part of the repository.
+
+  Not checked against real binaries: Mach-O with `LC_UNIXTHREAD` (crt1, macOS before 10.8), Delphi and
+  C++Builder, D and Nim, the KMDF and UMDF stubs, and UEFI images; their rules follow the runtime sources and
+  synthetic tests only. The `dyn Fn` vtable the stripped Rust rules check follows rustc's vtable layout
+  (`compiler/rustc_middle/src/ty/vtable.rs`).
+
+## Prior art
+
+Finding a program's own entry point behind the runtime's start-up code, and Go's `main.main` through the
+function table of the Go runtime, are well-established techniques, and Main Finder owes a great deal to the
+projects that made them widely known. With sincere thanks to their authors:
+
+- IDA Pro by Hex-Rays (commercial) identifies the compiler with startup signatures applied to the entry point
+  and recognizes `main()` with a per-compiler algorithm stored in its signature files, as described in
+  [IDA F.L.I.R.T. Technology: In-Depth](https://docs.hex-rays.com/user-guide/signatures/flirt/ida-f.l.i.r.t.-technology-in-depth).
+- [GoReSym](https://github.com/mandiant/GoReSym) by Mandiant (MIT License) recovers function names and
+  addresses, types, source file paths and the compiler version from Go binaries, stripped or not.
+- [redress](https://github.com/goretk/redress) by the goretk project (AGPL-3.0) reconstructs symbols, types and
+  packages from stripped Go binaries.
+- [Go Metadata Recovery](https://github.com/y637F9QQ2x/go-recover) (MIT), another extension of this suite,
+  recovers far more of the Go runtime's metadata in Binary Ninja: function names, struct types and build
+  information. Main Finder reads only `main.main` and `runtime.main` from the pclntab.
+- Binary Ninja itself (Vector 35) already names `main` in many dynamically linked ELF programs, and its
+  signature libraries name many C runtime functions; Main Finder uses those names wherever they exist.
+
+Main Finder is a modest, independent helper that covers only a small part of what these tools do.
+No code from these projects is used; this implementation follows the public documentation and sources of the
+runtimes and file formats involved: the runtime sources listed in `entry_finder/core/crt_patterns.py`, the
+pclntab layout described in Go's `src/debug/gosym/pclntab.go` and `src/runtime/symtab.go` (BSD-3-Clause), the
+Itanium C++ ABI and Rust symbol-mangling rules, the Microsoft PE/COFF specification, the System V ELF ABI and
+`<mach-o/loader.h>`. Main Finder is not affiliated with or endorsed by Hex-Rays, Mandiant, the goretk project
+or Vector 35.
 
 ## Development
 
 The core (`entry_finder/core`) is plain Python 3.10+ without Binary Ninja imports; `bn_adapter.py` and
 `plugin.py` connect it to Binary Ninja. The tests run without Binary Ninja against a fake API in
 `tests/fake_binaryninja` (whose signatures are compared with the real API sources when an installation is
-found):
+found). CI runs them on Linux, Windows and macOS with Python 3.10 to 3.13:
 
 ```
-python -m pytest tests/
+python -m pip install pytest "coverage[toml]"
+python -m coverage run -m pytest tests/ -v
+python -m coverage report
 ```
 
-The views of real binaries (see Limitations) are part of every test run; the binaries themselves are not in
-the repository. Set `MAIN_FINDER_SAMPLES` to a folder that contains `gh.exe` (the GitHub CLI) to also check the
-pclntab reader on that whole file.
+The last command fails when the line and branch coverage of the core drops below 90%. All test data is
+synthetic and generated by the tests: `tests/headers.py` writes the executable headers and Go tables, and
+`tests/toolchain_views.py` and `tests/toolchain_views_pe.py` build the toolchain views (see Limitations). The
+repository contains no binaries.
+
+Opt-in environment variables:
+
+| Variable | Effect |
+|---|---|
+| `MAIN_FINDER_SAMPLES` | A folder that contains `gh.exe` (the GitHub CLI): also check the pclntab reader on that whole file. |
+| `BN_PYTHON_API` | The directory that contains a Binary Ninja installation's `binaryninja/` package, for the comparison of the fake API with the real one (otherwise the usual installation folders are tried; the test is skipped when none is found). |
 
 ## License
 
-MIT, Copyright (c) 2026 Kazuma Matsumoto. See [LICENSE](LICENSE).
+Apart from its release workflow, Main Finder bundles no third-party code or data:
+`.github/workflows/release.yml` is Vector 35's, copied unchanged from
+[sample_plugin](https://github.com/Vector35/sample_plugin) (MIT License), with that license's permission
+notice at the top of the file.
+
+MIT, see [LICENSE](LICENSE).

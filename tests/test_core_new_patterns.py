@@ -367,7 +367,7 @@ def test_elf_rust_shape_is_strict_even_with_rust_evidence(main_calls):
 
 
 def test_pe_keeps_the_lenient_rust_shape_only_with_evidence():
-    # rg.exe-like: a /MT C main typed main(argc) whose only call hides argc, argv and sigpipe
+    # A /MT Rust program: a C main typed main(argc) whose only call hides argc, argv and sigpipe
     calls = [(fn(0x140001100), [UNKNOWN, UNKNOWN], [(fn(0x140002000), [code(0x140003000),
                                                                       fn_vtable(0x140385E70, drop=0x140002100)])])]
     patterns = [PATTERNS_BY_ID["rust-stripped-pe"], Pattern(id="c", kind=KIND_MAIN, hops=(Hop(min_args=2,

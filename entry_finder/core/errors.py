@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-__all__ = ["EntryFinderError", "ModelError", "ParseError"]
+__all__ = ["Cancelled", "EntryFinderError", "ModelError", "ParseError"]
 
 
 class EntryFinderError(Exception):
@@ -11,6 +11,10 @@ class EntryFinderError(Exception):
 
 class ParseError(EntryFinderError, ValueError):
     """Malformed, truncated or oversized input: header bytes, JSON documents, call descriptors."""
+
+
+class Cancelled(ParseError):
+    """A scan stopped because the caller's ``cancelled`` callback asked it to."""
 
 
 class ModelError(EntryFinderError, ValueError):

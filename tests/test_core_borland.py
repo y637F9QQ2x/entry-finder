@@ -105,7 +105,7 @@ def test_owner_hops_are_validated():
 
 
 def module_table(main, *, wide=False):
-    """push offset module_data; push 0; jmp __startup (c0nt.asm); word 6 of the table is main."""
+    """The entry code passes its module table (and 0) to __startup (c0nt.asm); word 6 of the table is main."""
     words = (Ref(addr=0x410000), Ref(addr=0x410010), Ref(addr=0x410020), Ref(addr=0x410030), Ref(addr=1), Ref(addr=0),
              Ref(name="", addr=main, code=True), Ref(addr=0))
     return Ref(addr=0x40C000, fields=words)

@@ -3,7 +3,6 @@
 from dataclasses import replace
 
 import binaryninja as bn
-import pytest
 from binaryninja import (MediumLevelILInstruction, MediumLevelILOperation, Segment, Symbol, SymbolType, Variable,
                          fake_auto_symbol, mlil_address_of, mlil_call, mlil_const, mlil_const_ptr, mlil_extern_ptr,
                          mlil_import, mlil_load, mlil_set_var, mlil_sx, mlil_var, mlil_var_field, mlil_zx)
@@ -12,7 +11,7 @@ import views
 from entry_finder import bn_adapter as adapter
 from entry_finder.core.models import EntryPoint, Limits, Ref
 from entry_finder.core.report import COMMENT_TAG
-from entry_finder.core.serialize import dumps_results
+from entry_finder.core.serialize import SearchRecord, dumps_record, dumps_results
 from headers import build_elf, build_pe
 
 
@@ -451,6 +450,47 @@ def test_metadata_errors_are_logged(monkeypatch):
     assert adapter.load_results(bv) is None
     warnings = [e[1] for e in bn.LOG if e[0] == "warn"]
     assert any("could not store" in w for w in warnings) and any("could not read" in w for w in warnings)
+
+
+def test_metadata_key_follows_the_package_rule():
+    assert adapter.METADATA_KEY == "entry_finder.state"
+    assert adapter.LEGACY_METADATA_KEYS == ("entry_finder.results",)
+
+
+def test_results_stored_by_an_earlier_version_are_read_and_carried_over():
+    bv = views.elf_glibc_view()
+    old = SearchRecord(entries=(entry(),), mode="annotate", threshold=0.5, root="_start", view="hello")
+    bv.metadata["entry_finder.results"] = dumps_record(old)  # the key earlier versions used
+    assert adapter.load_record(bv) == old and adapter.load_results(bv) == (entry(),)
+    assert adapter.METADATA_KEY not in bv.metadata  # reading changes nothing
+    new = SearchRecord(entries=(), mode="annotate", threshold=0.6, root="_start", view="hello")
+    assert adapter.store_record(bv, new) is True
+    assert set(bv.metadata) == {"entry_finder.state"} and adapter.load_record(bv) == new
+
+
+def test_the_new_key_wins_and_a_damaged_one_does_not_fall_back():
+    bv = views.elf_glibc_view()
+    bv.metadata["entry_finder.results"] = dumps_results([entry()])
+    bv.metadata[adapter.METADATA_KEY] = dumps_results([])
+    assert adapter.load_results(bv) == ()
+    bv.metadata[adapter.METADATA_KEY] = '{"format": "entry-finder/99", "entries": []}'  # a newer version's
+    assert adapter.load_record(bv) is None
+    assert any("entry_finder.state" in e[1] and "unsupported document format" in e[1] for e in bn.LOG)
+
+
+def test_an_old_key_that_cannot_be_removed_is_left_behind(monkeypatch):
+    bv = views.elf_glibc_view()
+    bv.metadata["entry_finder.results"] = dumps_results([entry()])
+    monkeypatch.setattr(bv, "remove_metadata", lambda key: (_ for _ in ()).throw(RuntimeError("read-only")))
+    assert adapter.store_results(bv, []) is True
+    assert adapter.load_results(bv) == ()  # the new key shadows the old one
+    assert any("could not remove the old results" in e[1] for e in bn.LOG)
+
+
+def test_a_document_that_cannot_be_written_is_not_stored():
+    bv = views.elf_glibc_view()
+    assert adapter.store_results(bv, [entry()] * 65) is False  # more entries than a document holds
+    assert bv.metadata == {} and any("could not store" in e[1] for e in bn.LOG)
 
 
 def test_view_helpers_handle_missing_attributes():

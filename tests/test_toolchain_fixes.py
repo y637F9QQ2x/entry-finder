@@ -1,5 +1,5 @@
-"""The fixes the real-toolchain views called for, on small inputs: ILT entry thunks, entry-named forwarders,
-Go under a cgo C main, MinGW's TLS callback and the constant-free main rule."""
+"""Toolchain-specific fixes on small inputs: ILT entry thunks, entry-named forwarders, Go under a cgo C main,
+MinGW's TLS callback and the constant-free main rule (the larger views are in test_toolchain_views.py)."""
 
 import binaryninja as bn
 import pytest

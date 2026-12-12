@@ -13,14 +13,16 @@ binary shows that the runtime is there.  For Rust that is
   ``__rust_alloc``, ...) when symbols are present.
 
 :func:`find_markers` scans bytes (or a :class:`~.reader.PagedSource`) in
-bounded chunks; it raises only :class:`~.errors.ParseError`.
+bounded chunks; it raises only :class:`~.errors.ParseError` (and its
+:class:`~.errors.Cancelled` when the caller's ``cancelled`` callback asks it
+to stop).
 """
 
 from __future__ import annotations
 
-from typing import Tuple
+from typing import Callable, Optional, Tuple
 
-from .errors import ParseError
+from .errors import Cancelled, ParseError
 from .reader import ByteReader
 
 __all__ = ["MARKERS", "RUST", "RUST_MARKERS", "RUST_SYMBOLS", "find_markers"]
@@ -42,12 +44,14 @@ MAX_SCAN = 512 * 1024 * 1024
 SCAN_CHUNK = 1 << 20
 
 
-def find_markers(data: object, markers: Tuple[bytes, ...] = RUST_MARKERS, *, limit: int = MAX_SCAN) -> bool:
+def find_markers(data: object, markers: Tuple[bytes, ...] = RUST_MARKERS, *, limit: int = MAX_SCAN,
+                 cancelled: Optional[Callable[[], bool]] = None) -> bool:
     """True if one of ``markers`` occurs in the first ``limit`` bytes of ``data``.
 
     ``data`` is bytes-like or a :class:`~.reader.PagedSource`; markers that
     straddle a chunk boundary are found.  Malformed arguments and unreadable
-    pages raise :class:`ParseError`.
+    pages raise :class:`ParseError`; ``cancelled`` is polled before each
+    chunk, and :class:`~.errors.Cancelled` is raised when it returns true.
     """
     if not isinstance(markers, tuple) or not markers or not all(isinstance(m, bytes) and m for m in markers):
         raise ParseError("markers must be a non-empty tuple of non-empty byte strings")
@@ -58,6 +62,8 @@ def find_markers(data: object, markers: Tuple[bytes, ...] = RUST_MARKERS, *, lim
     overlap = max(len(m) for m in markers) - 1
     position = 0
     while position < end:
+        if cancelled is not None and cancelled():
+            raise Cancelled("marker scan cancelled")
         length = min(SCAN_CHUNK + overlap, end - position)
         chunk = reader.read(position, length)
         if any(marker in chunk for marker in markers):

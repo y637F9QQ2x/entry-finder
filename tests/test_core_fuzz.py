@@ -6,19 +6,20 @@ so failures are reproducible.
 
 import json
 import random
+import re
 import string
 
 import pytest
 
-from entry_finder.core import binfmt, names
+from entry_finder.core import binfmt, gopclntab, names, runtimes
 from entry_finder.core.crt_patterns import DEFAULT_PATTERNS, Hop, pattern_from_pairs
 from entry_finder.core.errors import ModelError, ParseError
 from entry_finder.core.matcher import MatchReport, analyze
 from entry_finder.core.models import (FORMATS, IMAGE_TYPES, KINDS, BinaryInfo, Call, EntryPoint, Limits, Ref,
                                       parse_calls)
-from entry_finder.core.reader import ByteReader
-from entry_finder.core.serialize import dumps_results, loads_results
-from headers import build_elf, build_macho, build_pe
+from entry_finder.core.reader import ByteReader, PagedSource
+from entry_finder.core.serialize import SearchRecord, dumps_record, dumps_results, loads_record, loads_results
+from headers import build_elf, build_macho, build_moduledata, build_pclntab, build_pe
 
 ITERATIONS = 2000
 SEED = 42
@@ -212,6 +213,170 @@ def test_fuzz_results_structures():
             loads_results(json.dumps(document, allow_nan=True))
         except ParseError:
             pass
+
+
+# --------------------------------------------------------------------------- search records (entry-finder/2)
+
+
+def random_line(rng: random.Random) -> str:
+    return random_name(rng).replace("\x00", "")
+
+
+def random_record(rng: random.Random) -> SearchRecord:
+    return SearchRecord(entries=tuple(random_entry(rng) for _ in range(rng.randint(0, 3))),
+                        mode=rng.choice(["", "annotate", "report"]),
+                        threshold=rng.choice([None, 0.0, 1.0, round(rng.random(), 3)]),
+                        root=random_line(rng), binary=random_line(rng),
+                        notes=tuple(random_line(rng) for _ in range(rng.randint(0, 4))),
+                        changes=tuple(random_line(rng) for _ in range(rng.randint(0, 4))), view=random_line(rng))
+
+
+INFLATED_NUMBERS = ["9" * 30, "1e400", "-1", "4294967296", "18446744073709551616", "1.5", "-0", "2e-400"]
+RUN_VALUES = [None, True, False, 0, -1, 1.5, 2, float("inf"), "", "x", [], {}, ["x"], [1], {"a": 1}, 2 ** 70,
+              "report", ["y" * 2000], "z" * 2000, ["n"] * 65]
+
+
+def test_fuzz_record_round_trip_and_mutations():
+    rng = rng_for(30)
+    for _ in range(ITERATIONS):
+        record = random_record(rng)
+        text = dumps_record(record)
+        assert loads_record(text) == record
+        choice = rng.random()
+        if choice < 0.35:  # character flips, deletions and insertions
+            chars = list(text)
+            for _ in range(rng.randint(1, 5)):
+                at = rng.randrange(len(chars))
+                operation = rng.random()
+                if operation < 0.4:
+                    chars[at] = rng.choice(ALPHABET + '"{}[],:0123456789-eE')
+                elif operation < 0.7:
+                    del chars[at]
+                else:
+                    chars.insert(at, rng.choice('"{}[],:-.eE0123456789tnfaIN'))
+            mutated = "".join(chars)
+        elif choice < 0.5:  # truncation
+            mutated = text[:rng.randrange(len(text))]
+        elif choice < 0.75:  # inflated numbers
+            mutated = re.sub(r"-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?",
+                             lambda match: rng.choice(INFLATED_NUMBERS + [match.group(0)]), text)
+        else:  # unknown, missing or retyped run fields
+            document = json.loads(text)
+            run = document["run"]
+            for _ in range(rng.randint(1, 3)):
+                key = rng.choice(sorted(run) + ["extra", "entries", "format"])
+                if rng.random() < 0.2:
+                    run.pop(key, None)
+                else:
+                    run[key] = rng.choice(RUN_VALUES)
+            mutated = json.dumps(document, allow_nan=True)
+        try:
+            loaded = loads_record(mutated.encode("utf-8") if rng.random() < 0.3 else mutated)
+        except ParseError:
+            continue
+        assert isinstance(loaded, SearchRecord)
+        assert all(len(line) <= 1024 for line in loaded.notes + loaded.changes + (loaded.root, loaded.binary,
+                                                                                  loaded.view))
+
+
+# --------------------------------------------------------------------------- Go pclntab and moduledata
+
+GO_FUNCTIONS = (("runtime.main", 0x436000), ("main.init", 0x4A1000), ("main.main", 0x4A1B20))
+GO_TABLE_ADDRESS = 0x4C0000
+GO_TEXT = 0x401000
+
+
+def go_table(rng: random.Random, versions=("1.2", "1.16", "1.18", "1.20")):
+    ptrsize, little = rng.choice([4, 8]), rng.random() < 0.5
+    table = build_pclntab(GO_FUNCTIONS, version=rng.choice(versions), ptrsize=ptrsize, little=little,
+                          text_start=GO_TEXT, header_text=rng.choice([None, 0]))
+    return ptrsize, little, table
+
+
+def test_fuzz_moduledata_text():
+    rng = rng_for(31)
+    for _ in range(ITERATIONS):
+        ptrsize, little, table = go_table(rng, ("1.18", "1.20"))
+        prefix = rng.choice([0, 1, 4, 8, 13])
+        segment = bytes(prefix) + build_moduledata(GO_TABLE_ADDRESS, table, GO_TEXT, ptrsize=ptrsize,
+                                                   little=little) + bytes(rng.randint(0, 16))
+        pristine = True
+        if rng.random() < 0.7:
+            segment, pristine = mutate(rng, segment), False
+        if rng.random() < 0.5:
+            table, pristine = mutate(rng, table), False
+        address = rng.choice([GO_TABLE_ADDRESS, rng.randrange(2 ** 32, 2 ** 64), -rng.randrange(1, 2 ** 64),
+                              rng.randrange(2 ** 64), (1 << (8 * ptrsize)) - 1])
+        start = rng.choice([0x500000, 0x500000 + rng.randrange(1, 8), rng.randrange(2 ** 64), -1])
+        limit = rng.choice([gopclntab.MAX_SCAN, rng.randint(0, 512)])
+        try:
+            text = gopclntab.moduledata_text(segment, start, table, address, limit=limit)
+        except ParseError:
+            continue
+        assert text is None or (isinstance(text, int) and 0 < text < 2 ** 64)
+        if pristine and address == GO_TABLE_ADDRESS and start == 0x500000 and prefix % ptrsize == 0 \
+                and limit >= len(segment):
+            assert text == GO_TEXT
+
+
+def test_fuzz_find_tables_and_header_text_start():
+    rng = rng_for(32)
+    for _ in range(ITERATIONS):
+        _ptrsize, _little, table = go_table(rng)
+        data = mutate(rng, table, rounds=6)
+        if rng.random() < 0.3:
+            data = data[:rng.randrange(len(data) + 1)]
+        data = bytes(rng.choice([0, 3, 4, 16])) + data
+        start = rng.choice([0, 1, 4, -4, rng.randrange(len(data) + 8)])
+        limit = rng.choice([1, 2, gopclntab.MAX_TABLES])
+        try:
+            offsets = gopclntab.find_tables(data, start=start, limit=limit)
+        except ParseError:
+            offsets = ()
+        assert isinstance(offsets, tuple) and len(offsets) <= limit
+        assert all(isinstance(o, int) and o % 4 == 0 and max(start, 0) <= o < len(data) for o in offsets)
+        assert all(gopclntab._header(ByteReader(data), o) is not None for o in offsets)
+        for offset in offsets + (0, rng.randrange(len(data) + 8)):
+            try:
+                value = gopclntab.header_text_start(data, offset)
+            except ParseError:
+                continue
+            assert value is None or (isinstance(value, int) and 0 <= value < 2 ** 64)
+
+
+def test_fuzz_find_markers_over_failing_sources(monkeypatch):
+    monkeypatch.setattr(runtimes, "SCAN_CHUNK", 0x200)  # many chunk boundaries in small inputs
+    rng = rng_for(33)
+    for _ in range(ITERATIONS):
+        size = rng.randint(0, 0x1000)
+        markers = rng.choice([runtimes.RUST_MARKERS, (b"/rustc/",), (b"\xff",)])
+        buffer = bytearray(size)
+        if size and rng.random() < 0.5:
+            marker = rng.choice(markers)
+            at = rng.randrange(size)
+            buffer[at:at + len(marker)] = marker
+            del buffer[size:]
+        data = bytes(buffer)
+        mode = rng.choice(["ok", "raise", "short", "type"])
+        failing = rng.randrange(size + 1)
+
+        def read(offset, length, data=data, mode=mode, failing=failing):
+            if mode != "ok" and offset + length > failing:
+                if mode == "raise":
+                    raise OSError("unreadable page")
+                if mode == "short":
+                    return data[offset:offset + length - 1]
+                return "not bytes"
+            return data[offset:offset + length]
+
+        source = PagedSource(read, size, page_size=rng.choice([16, 0x100]))
+        limit = rng.choice([0, 1, size, size + 10, rng.randint(0, size)])
+        try:
+            found = runtimes.find_markers(source, markers, limit=limit)
+        except ParseError:
+            continue
+        # the windowed scan finds exactly what a search of the whole prefix finds
+        assert found is any(marker in data[:limit] for marker in markers)
 
 
 # --------------------------------------------------------------------------- call descriptors

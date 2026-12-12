@@ -1,6 +1,8 @@
 """plugin.py: settings, the background task, the commands and their safety wrappers."""
 
+import dataclasses
 import json
+import types
 
 import binaryninja as bn
 import pytest
@@ -8,8 +10,10 @@ import pytest
 import views
 from entry_finder import bn_adapter as adapter
 from entry_finder import plugin
+from entry_finder.core.errors import ParseError
 from entry_finder.core.report import COMMENT_TAG, NOTHING_FOUND
-from entry_finder.core.serialize import loads_record
+from entry_finder.core.serialize import MAX_LINE, loads_record
+from headers import build_elf
 
 FIND = "Find main/WinMain/DllMain and Annotate"
 REPORT = "Find main/WinMain/DllMain (Report Only)"
@@ -286,6 +290,100 @@ def test_view_keys_for_unhashable_views():
     assert plugin._claim(view) and not plugin._claim(view)
 
 
+def test_session_results_are_not_served_to_a_later_view_with_the_same_hash(monkeypatch):
+    # The real BinaryView hashes by its core handle's address, which a view opened later can reuse.
+    monkeypatch.setattr(bn.BinaryView, "__hash__", lambda self: 0x5EED)
+    first, second = views.elf_glibc_view(), views.elf_glibc_view()
+    second.file.filename = "/srv/samples/other"
+    assert hash(first) == hash(second) and first.file.session_id != second.file.session_id
+    plugin.FindTask(first, annotate=False, options=plugin.Options(show_report=False)).start()
+    bn.STATE["ui"] = True
+    assert plugin.show_last_results(second) is None and "No stored results" in bn.MESSAGES[-1][1]
+    assert plugin.show_last_results(first).startswith("# Main Finder: last results for hello")
+    # without session ids (equal keys), the record's file name still keeps the views apart
+    for bv in (first, second):
+        bv.file = types.SimpleNamespace(filename=bv.file.filename)
+    plugin._SESSION.clear()
+    plugin.FindTask(first, annotate=False, options=plugin.Options(show_report=False)).start()
+    assert plugin._view_key(first) == plugin._view_key(second) == ("view", 0x5EED, None)
+    assert plugin.show_last_results(second) is None and "No stored results" in bn.MESSAGES[-1][1]
+    assert plugin.show_last_results(first).startswith("# Main Finder: last results for hello")
+
+
+# --------------------------------------------------------------------------- search records and long lines
+
+
+def renamed_root(name):
+    """The MSVC view whose start-up function (the one Find From Current Function starts at) is called ``name``."""
+    bv = views.pe_msvc_view()
+    seh = bv.get_function_at(views.PE_SEH)
+    seh._symbol = bn.fake_auto_symbol(bn.SymbolType.FunctionSymbol, views.PE_SEH, name)
+    return bv, seh
+
+
+@pytest.mark.parametrize("annotate", [True, False])
+def test_an_over_long_root_label_is_clipped_in_the_record(registered_settings, annotate):
+    bv, seh = renamed_root("x" * 1100)  # a long C++ template name, say
+    command = plugin.find_from_function if annotate else plugin.find_from_function_report_only
+    task = command(bv, seh)
+    assert task.completed and [e.addr for e in task.accepted] == [views.PE_MAIN]
+    assert len(task.record.root) == MAX_LINE and task.record.root.endswith("...")
+    assert task.record.root.startswith("x" * 1000)
+    assert len(bn.REPORTS) == 1  # the report was shown
+    if annotate:
+        assert task.summary.renamed == 1
+        assert adapter.load_record(bv) == task.record  # stored, and the stored document reads back
+    else:
+        assert task.summary is None and adapter.load_record(bv) is None
+    assert plugin.show_last_results(bv) is not None
+
+
+def test_an_over_long_interpreter_is_clipped_in_the_record(registered_settings):
+    bv = views.elf_glibc_view()
+    bv.parent_view = views.raw_view(build_elf(e_type=3, entry=views.ELF_START, loads=(views.ELF_BASE,),
+                                              interp=b"/" + b"l" * 2999))
+    assert len(adapter.binary_info(bv).interpreter) == 3000  # allowed in BinaryInfo, too long for a record line
+    task = plugin.find_and_annotate(bv)
+    assert task.completed and task.summary.renamed == 1
+    assert len(task.record.binary) == MAX_LINE and task.record.binary.endswith("...")
+    assert adapter.load_record(bv) == task.record
+
+
+def test_an_over_long_note_is_clipped_in_the_record(monkeypatch, registered_settings):
+    registered_settings.set_double("entry_finder.minConfidence", 0.99)  # nothing is annotated
+    created = tuple(0x140010000 + 0x10 * index for index in range(100))
+    real = adapter.analyze_view
+
+    def analyze_and_create(*args, **kwargs):
+        return dataclasses.replace(real(*args, **kwargs), created=created)
+
+    monkeypatch.setattr(adapter, "analyze_view", analyze_and_create)
+    bv = views.elf_glibc_view()
+    task = plugin.find_and_annotate(bv)
+    assert task.completed and task.accepted == []
+    [note] = [n for n in task.record.notes if "removed again" in n]
+    assert len(note) == MAX_LINE and note.endswith("...")
+    assert all(len(line) <= MAX_LINE for line in task.record.notes + task.record.changes)
+    assert "0x140010630" in bn.REPORTS[0][3]  # the report keeps the whole note
+    assert adapter.load_record(bv) == task.record
+
+
+def test_a_record_that_cannot_be_built_does_not_hide_the_annotation(monkeypatch, registered_settings):
+    def refuse(**fields):
+        raise ParseError("an odd record")
+
+    monkeypatch.setattr(plugin, "SearchRecord", refuse)
+    bn.STATE["ui"] = True
+    bv = views.elf_glibc_view()
+    task = plugin.find_and_annotate(bv)
+    assert task.completed and task.record is None and task.summary.renamed == 1
+    assert bv.get_function_at(views.ELF_MAIN).name == "main"
+    assert len(bn.REPORTS) == 1 and bv.navigations == [("Linear:ELF", views.ELF_MAIN)]
+    assert adapter.load_record(bv) is None and plugin._SESSION == {}
+    assert any("could not be recorded" in e[1] and "an odd record" in e[1] for e in bn.LOG if e[0] == "warn")
+    assert not any("The search failed" in m[1] for m in bn.MESSAGES)
+
+
 # --------------------------------------------------------------------------- show last results and export
 
 
@@ -319,6 +417,18 @@ def test_show_last_results_reads_version_1_documents():
     adapter.store_results(bv, [views_entry()])
     markdown = plugin.show_last_results(bv)
     assert "## main at" in markdown and "Mode:" not in markdown
+
+
+def test_a_database_saved_by_an_earlier_version_keeps_its_results(registered_settings):
+    from entry_finder.core.serialize import SearchRecord, dumps_record
+
+    bv = views.elf_glibc_view()
+    old = SearchRecord(entries=(views_entry(),), mode="annotate", threshold=0.5, root="_start", view="hello")
+    bv.metadata["entry_finder.results"] = dumps_record(old)  # the key earlier versions used
+    markdown = plugin.show_last_results(bv)
+    assert "saved in the database" in markdown and "## main at" in markdown
+    plugin.find_and_annotate(bv)  # the next annotating search moves the state to the new key
+    assert set(bv.metadata) == {"entry_finder.state"} and adapter.load_record(bv).mode == "annotate"
 
 
 def views_entry():
@@ -371,6 +481,43 @@ def test_annotate_as_needs_a_function_start():
         plugin.annotate_current_function(views.pe_msvc_view(), object())
     bn.queue_response("get_choice_input", 999)
     assert plugin.annotate_current_function(views.pe_msvc_view(), views.pe_msvc_view().functions[0]) is None
+
+
+def test_annotate_as_waits_for_a_running_search(monkeypatch, registered_settings):
+    bv = views.pe_msvc_view()
+    func = bv.get_function_at(views.PE_MAIN)
+    bn.STATE["ui"] = True
+    assert plugin._claim(bv)  # a search of this view is running
+    bn.queue_response("get_choice_input", plugin.MANUAL_KINDS.index("MAIN"))
+    assert plugin.annotate_current_function(bv, func) is None
+    assert bv.user_symbols == {} and bv.mutations == []
+    assert "A Main Finder search is running for this view" in bn.MESSAGES[-1][1]
+    plugin._release(bv)
+    bn.queue_response("get_choice_input", plugin.MANUAL_KINDS.index("MAIN"))
+    assert plugin.annotate_current_function(bv, func).renamed == 1 and func.name == "main"
+    assert plugin._claim(bv)  # released after annotating
+    plugin._release(bv)
+
+    def explode(*args, **kwargs):
+        raise RuntimeError("view closed")
+
+    monkeypatch.setattr(adapter, "apply_entry_points", explode)
+    bn.queue_response("get_choice_input", plugin.MANUAL_KINDS.index("MAIN"))
+    with pytest.raises(RuntimeError, match="view closed"):
+        plugin.annotate_current_function(bv, func)
+    assert plugin._claim(bv)  # released when annotating fails
+
+
+@pytest.mark.parametrize("name, symbol_type", [("a" * 5000, bn.SymbolType.ImportedFunctionSymbol),
+                                               ("sub_\x00140002000", bn.SymbolType.FunctionSymbol)])
+def test_annotate_as_accepts_any_current_name(registered_settings, name, symbol_type):
+    """Names longer than a model allows, or with a NUL, are clipped like every other name the adapter reads."""
+    bv = views.pe_msvc_view()
+    func = bv.add_fake_function(0x140002000, name=name, symbol_type=symbol_type, instructions=[])
+    bn.queue_response("get_choice_input", plugin.MANUAL_KINDS.index("MAIN"))
+    summary = plugin.annotate_current_function(bv, func)
+    assert summary is not None and summary.renamed == 1 and summary.commented == 1
+    assert func.name == "main" and "chosen by the user" in func.comment
 
 
 # --------------------------------------------------------------------------- wrappers and registration

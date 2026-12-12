@@ -362,7 +362,7 @@ def test_analyze_view_reports_go_main_from_the_pclntab(monkeypatch):
     assert (analysis.report.best.kind, analysis.report.best.addr) == ("GO_MAIN", 0x140002F00)
     assert any("pclntab" in n for n in analysis.notes)
 
-    def broken(bv, info=None, notes=None):
+    def broken(bv, info=None, notes=None, cancelled=None):
         raise RuntimeError("bad table")
 
     monkeypatch.setattr(adapter, "go_symbols", broken)
@@ -462,12 +462,12 @@ def test_tags_are_added_once_and_replaced_when_they_change():
 
 def test_import_stub_entry_points_are_renamed():
     bv = views.pe_msvc_view()
-    stub = bv.add_fake_function(0x140001090, name="Py_Main", symbol_type=SymbolType.ImportedFunctionSymbol,
+    stub = bv.add_fake_function(0x140001090, name="AppMain", symbol_type=SymbolType.ImportedFunctionSymbol,
                                 instructions=[])
     summary = adapter.apply_entry_points(bv, [entry(addr=0x140001090, kind="WMAIN", name="wmain")],
                                          prototypes=False, comments=False)
     assert summary.renamed == 1 and stub.name == "wmain"
-    assert summary.changes == ["renamed Py_Main at 0x140001090 to wmain"]
+    assert summary.changes == ["renamed AppMain at 0x140001090 to wmain"]
 
 
 def test_empty_prototypes_are_not_applied():

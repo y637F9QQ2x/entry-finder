@@ -25,7 +25,7 @@ def elf_glibc_view(*, named_main: bool = False, user_named_main: bool = False) -
     """x86-64 PIE: _start passes main to __libc_start_main through the PLT."""
     raw = raw_view(build_elf(e_type=3, entry=ELF_START, loads=(ELF_BASE,)))
     bv = bn.BinaryView(bytes(0x3000), start=ELF_BASE, view_type="ELF", parent_view=raw, entry_point=ELF_START,
-                       filename="/home/user/hello",
+                       filename="/srv/samples/hello",
                        segments=[Segment(ELF_BASE, ELF_BASE + 0x1000, DATA),
                                  Segment(ELF_BASE + 0x1000, ELF_BASE + 0x2000, CODE),
                                  Segment(ELF_BASE + 0x2000, ELF_BASE + 0x3000, DATA)])

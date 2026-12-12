@@ -6,6 +6,8 @@ from binaryninja import Section, Segment
 
 import views
 from entry_finder import bn_adapter as adapter
+from entry_finder import plugin
+from entry_finder.core import gopclntab
 from headers import build_moduledata, build_pclntab
 
 BASE = 0x400000
@@ -129,3 +131,67 @@ def test_scan_budget(monkeypatch, budget):
     monkeypatch.setattr(adapter, "MAX_GO_SCAN", budget)
     bv = cgo_view(header_text=0, moduledata=True, gopclntab_section=False)
     assert adapter.go_symbols(bv, ELF) == {}
+
+
+def test_a_header_with_4_byte_pointers_above_4_gib_is_skipped():
+    """A 64-bit PE whose data holds a 4-byte-pointer pclntab header (at 0x140004010) before the real table."""
+    decoy = build_pclntab([("runtime.main", 0x1000)], ptrsize=4, text_start=0x1000)
+    table = build_pclntab([("runtime.main", 0x140001A00), ("main.main", 0x140002F00)], header_text=0,
+                          text_start=0x140001000)
+    data = bytearray(0x8000)
+    data[0x4010:0x4010 + len(decoy)] = decoy
+    data[0x4200:0x4200 + len(table)] = table
+    bv = bn.BinaryView(bytes(data), start=0x140000000, view_type="PE",
+                       segments=[Segment(0x140000000, 0x140001000, views.DATA),
+                                 Segment(0x140001000, 0x140004000, views.CODE),
+                                 Segment(0x140004000, 0x140008000, views.DATA)])
+    bv.add_fake_section(Section(".text", 0x140001000, 0x3000))
+    bv.add_fake_section(Section(".symtab", 0x140007000, 4))  # the Go linker's mark in PE files
+    assert gopclntab.find_tables(adapter._source(bv, 0x140004000, 0x4000)) == (0x10, 0x200)
+    # the decoy's moduledata search is a ParseError (its address does not fit 4 bytes), not an OverflowError
+    found = adapter.go_symbols(bv, adapter.BinaryInfo(format="pe"))
+    assert found == {"runtime.main": 0x140001A00, "main.main": 0x140002F00}
+
+
+def test_a_cancel_during_the_go_phase_stops_it(monkeypatch):
+    state = {"cancel": False}
+    real = adapter._go_bases
+
+    def bases_then_cancel(*args, **kwargs):
+        state["cancel"] = True  # the user cancels while the moduledata is searched
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "_go_bases", bases_then_cancel)
+    notes = []
+    assert adapter.go_symbols(cgo_view(header_text=0, moduledata=True), ELF, notes,
+                              cancelled=lambda: state["cancel"]) == {}
+    assert notes == []
+    state["cancel"] = False
+    bv = cgo_view(header_text=0, moduledata=True)
+    bv.add_fake_function(0x401010, name="_start", instructions=[])
+    bv._entry = 0x401010
+    analysis = adapter.analyze_view(bv, cancelled=lambda: state["cancel"])
+    assert analysis.report.entries == () and not any("pclntab" in n for n in analysis.notes)
+    monkeypatch.setattr(adapter, "_go_bases", real)  # without the cancel the same view gives main.main
+    state["cancel"] = False
+    found = adapter.go_symbols(cgo_view(header_text=0, moduledata=True), ELF, cancelled=lambda: state["cancel"])
+    assert found["main.main"] == MAIN_MAIN
+    assert adapter.go_symbols(cgo_view(), ELF, cancelled=lambda: True) == {}  # checked before each table
+
+
+def test_a_search_cancelled_in_the_go_phase_commits_nothing(monkeypatch):
+    bv = cgo_view(header_text=0, moduledata=True)
+    bv.add_fake_function(0x401010, name="_start", instructions=[])
+    bv._entry = 0x401010
+    task = plugin.FindTask(bv, options=plugin.Options())
+    real = adapter._go_bases
+
+    def bases_then_cancel(*args, **kwargs):
+        task.cancel()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "_go_bases", bases_then_cancel)
+    task.start()
+    assert task.finished and not task.completed and task.record is None
+    assert bv.mutations == [] and adapter.load_record(bv) is None and bn.REPORTS == []
+    assert any("The search was cancelled" in e[1] for e in bn.LOG if e[0] == "warn")

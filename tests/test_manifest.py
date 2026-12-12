@@ -80,6 +80,10 @@ def test_metadata_values(manifest):
 
     for _method, name, _description, _action, _check in plugin.COMMANDS:
         assert name in long, name
+    # Markdown the Extension Manager shows instead of the README (whose relative links would not resolve there)
+    for needle in ("## Features", "## Usage", "Plugins > Main Finder", "Settings > Main Finder"):
+        assert needle in long, needle
+    assert "](" not in long  # no links
     assert manifest["minimumbinaryninjaversion"] == 10601
     assert manifest["author"] == "Kazuma Matsumoto"
 
@@ -94,7 +98,7 @@ def test_name_and_description(manifest):
 
 def test_version(manifest):
     version = manifest["version"]
-    assert VERSION_RE.match(version) and version == "1.0.0"
+    assert VERSION_RE.match(version) and version == "1.0.1"
     from entry_finder import __version__
 
     assert __version__ == version
@@ -110,11 +114,22 @@ def test_repository_files():
     for name in ("README.md", "LICENSE", "plugin.json", "__init__.py", ".gitignore", "pyproject.toml"):
         assert (ROOT / name).is_file(), name
     gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8").split()
-    assert {"__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/", ".coverage"} <= set(gitignore)
+    assert {"__pycache__/", "*.pyc", ".pytest_cache/", "*.bndb", "dist/", "*.egg-info/", ".coverage",
+            "htmlcov/"} <= set(gitignore)
+    assert (ROOT / ".gitattributes").read_bytes() == b"* text=auto eol=lf\n"
     pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert pyproject.splitlines()[0] == ("# Main Finder is a Binary Ninja plugin, not an installable Python "
+                                         "distribution.")
     assert "[tool.pytest.ini_options]" in pyproject
     assert 'testpaths = ["tests"]' in pyproject and 'addopts = "--import-mode=importlib -q"' in pyproject
+    assert 'include = ["entry_finder/core/*"]' in pyproject and "fail_under = 90" in pyproject
     assert (ROOT / "entry_finder" / "__init__.py").is_file() and (ROOT / "entry_finder" / "core").is_dir()
+    ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+    for needle in ("ubuntu-latest", "windows-latest", "macos-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
+                   "coverage report"):
+        assert needle in ci, needle
+    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "Vector35/plugin_actions@v1" in release
 
 
 def test_readme_mentions_every_command_and_setting():
@@ -122,8 +137,42 @@ def test_readme_mentions_every_command_and_setting():
 
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     for _method, name, _description, _action, _check in plugin.COMMANDS:
-        assert name in readme, name
-    for key, _props in plugin.SETTINGS:
+        assert f"Plugins > {plugin.MENU} > {name}" in readme, name
+    for key, props in plugin.SETTINGS:
         assert f"entry_finder.{key}" in readme, key
+        assert props["title"] in readme, props["title"]
     for pattern in ("glibc", "MSVC", "MinGW", "Rust", "Go", "DllMain", "DriverEntry", "KMDF"):
         assert pattern in readme
+
+
+def test_readme_sections_and_prior_art():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    headings = [line for line in readme.splitlines() if line.startswith("## ")]
+    for heading in ("## Installation", "## Usage", "## Settings", "## Limitations", "## Prior art",
+                    "## Development", "## License"):
+        assert heading in headings, heading
+    prior_art = readme.split("\n## Prior art\n", 1)[1].split("\n## ", 1)[0]
+    for credited in ("IDA Pro", "Hex-Rays", "GoReSym", "Mandiant", "MIT License", "redress", "goretk", "AGPL-3.0",
+                     "Go Metadata Recovery", "Vector 35"):
+        assert credited in prior_art, credited
+    assert "No code from these projects is used" in prior_art and "not affiliated with or endorsed by" in prior_art
+    for claim in ("the first", "the only", "best", "better", "faster", "superior", "unlike"):
+        assert claim not in prior_art.lower(), claim
+    for variable in ("MAIN_FINDER_SAMPLES", "BN_PYTHON_API"):
+        assert variable in readme, variable
+
+
+def test_readme_license_and_metadata():
+    from entry_finder import bn_adapter
+
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    license_section = readme.split("\n## License\n", 1)[1]
+    assert readme.endswith("\n\nMIT, see [LICENSE](LICENSE).\n")
+    # The one third-party file, Vector 35's release workflow, is credited and carries its MIT permission notice.
+    assert "bundles no third-party code or data" in license_section and "sample_plugin" in license_section
+    release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "https://github.com/Vector35/sample_plugin" in release and "Permission is hereby granted" in release
+    assert "Matsumoto" not in readme  # the author's name is in LICENSE and plugin.json only
+    assert f"`{bn_adapter.METADATA_KEY}`" in readme
+    for key in bn_adapter.LEGACY_METADATA_KEYS:
+        assert f"`{key}`" in readme, key

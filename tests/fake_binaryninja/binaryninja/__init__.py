@@ -12,12 +12,13 @@ Test-only helpers (not part of the real API) are prefixed ``fake_`` or
 from __future__ import annotations
 
 import enum
+import itertools
 import json
 import re
 from contextlib import contextmanager
 from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
-# --------------------------------------------------------------------------- enums (values copied from enums.py)
+# --------------------------------------------------------------------------- enums (the API's numeric values)
 
 
 class SymbolType(enum.IntEnum):
@@ -552,9 +553,18 @@ class Section:
         return self.start <= i < self.end
 
 
+_SESSION_IDS = itertools.count(1)
+
+
 class FileMetadata:
     def __init__(self, filename: str = "") -> None:
         self.filename = filename
+        self._session_id = next(_SESSION_IDS)
+
+    @property
+    def session_id(self) -> int:
+        """Unique per opened file, as in the real API."""
+        return self._session_id
 
 
 class ReferenceSource:

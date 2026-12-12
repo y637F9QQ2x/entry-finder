@@ -32,7 +32,10 @@ address -- and callers should check the decoded addresses (see
 
 Only the names asked for are compared, so a lookup reads a few bytes per
 function.  Everything is bounds-checked; bad input raises :class:`ParseError`
-(:func:`find_functions` never raises).
+(:func:`find_functions` never raises).  The scans and the lookup take an
+optional ``cancelled`` callback, polled once per chunk (every 4096 functions
+in a lookup); when it returns true they raise :class:`~.errors.Cancelled`, a
+:class:`ParseError`.
 """
 
 from __future__ import annotations
@@ -40,7 +43,7 @@ from __future__ import annotations
 from types import MappingProxyType
 from typing import Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
-from .errors import ParseError
+from .errors import Cancelled, ParseError
 from .reader import ByteReader, PagedSource
 
 __all__ = ["GO_ENTRY_NAMES", "MAGICS", "find_functions", "find_tables", "header_text_start", "lookup",
@@ -55,6 +58,9 @@ MAX_TABLES = 8
 MAX_SCAN = 512 * 1024 * 1024
 SCAN_CHUNK = 1 << 20
 MAX_MODULEDATA_HITS = 64
+#: Matches of the moduledata needle (aligned or not) examined per search.
+MAX_NEEDLE_MATCHES = 4096
+LOOKUP_POLL = 4096
 #: Word indices in runtime.moduledata (Go 1.18+): pcHeader, funcnametab, cutab, filetab, pctab, pclntable
 #: and ftab (three words per slice), findfunctab, minpc, maxpc, text.
 _MD_MINPC, _MD_MAXPC, _MD_TEXT = 20, 21, 22
@@ -121,19 +127,30 @@ def header_text_start(data: object, offset: int = 0) -> Optional[int]:
     return table.word(2) if table.relative else None
 
 
-def find_tables(data: object, *, start: int = 0, limit: int = MAX_TABLES) -> Tuple[int, ...]:
+def _not_a_header(chunk: bytes, at: int) -> bool:
+    """True when the bytes after the magic at ``at`` fail :func:`_header`'s checks (``False`` past the chunk)."""
+    return at + 8 <= len(chunk) and bool(chunk[at + 4] or chunk[at + 5] or chunk[at + 6] not in (1, 2, 4)
+                                         or chunk[at + 7] not in (4, 8))
+
+
+def find_tables(data: object, *, start: int = 0, limit: int = MAX_TABLES,
+                cancelled: Optional[Callable[[], bool]] = None) -> Tuple[int, ...]:
     """Offsets of plausible pclntab headers in ``data`` (bytes or a :class:`~.reader.PagedSource`)."""
     reader = ByteReader(data)  # type: ignore[arg-type]
     end = min(reader.size, start + MAX_SCAN)
     found: List[int] = []
     position = max(start, 0)
     while position < end and len(found) < limit:
+        if cancelled is not None and cancelled():
+            raise Cancelled("pclntab scan cancelled")
         chunk = reader.read(position, min(SCAN_CHUNK + 8, end - position))
         hits = []
         for magic in _MAGIC_BYTES:
             at = chunk.find(magic)
             while at >= 0:
-                if at < SCAN_CHUNK and (position + at) % 4 == 0:
+                # The in-chunk test is _header's own, so (nearly) every survivor is a header and ``limit``
+                # also bounds the _header calls; the results are the same as without it.
+                if at < SCAN_CHUNK and (position + at) % 4 == 0 and not _not_a_header(chunk, at):
                     hits.append(position + at)
                 at = chunk.find(magic, at + 1)
         for offset in sorted(set(hits)):
@@ -168,14 +185,16 @@ def _safe(predicate: Callable[[int], bool], value: int) -> bool:
 
 def lookup(data: object, names: Sequence[str] = GO_ENTRY_NAMES, *, offset: int = 0,
            text_start: Optional[int] = None, is_code: Optional[Callable[[int], bool]] = None,
-           base: Optional[int] = None) -> Dict[str, int]:
+           base: Optional[int] = None, cancelled: Optional[Callable[[], bool]] = None) -> Dict[str, int]:
     """Entry addresses of the functions called ``names`` in the pclntab at ``offset`` of ``data``.
 
     Go 1.18+ entries are offsets from the text base: ``base`` when given
     (for example :func:`moduledata_text`), else the header's own textStart
     when it is not 0 and ``is_code`` (if given) accepts it, else
     ``text_start`` (the text section's address).  Without any of them a
-    :class:`ParseError` is raised.  Older tables hold absolute entries.
+    :class:`ParseError` is raised.  Older tables hold absolute entries.  A
+    function table shorter than the header's function count is a
+    :class:`ParseError` as well.
     """
     table = _Table(data, offset)
     reader = table.reader
@@ -184,9 +203,13 @@ def lookup(data: object, names: Sequence[str] = GO_ENTRY_NAMES, *, offset: int =
         return {}
     longest = max(len(key) for key in wanted)
     names_at, functab, field, records = table.layout()
+    if table.count and not reader.contains(functab, 2 * table.count * field):
+        raise ParseError("the function table is shorter than its function count")
     text = _text_base(table, text_start, is_code, base)
     found: Dict[str, int] = {}
     for index in range(table.count):
+        if cancelled is not None and index % LOOKUP_POLL == 0 and cancelled():
+            raise Cancelled("pclntab lookup cancelled")
         record = records + reader.uint(functab + (2 * index + 1) * field, field)
         if not reader.contains(record, field + 4):
             raise ParseError(f"function record {index} lies outside the data")
@@ -202,7 +225,8 @@ def lookup(data: object, names: Sequence[str] = GO_ENTRY_NAMES, *, offset: int =
 
 
 def moduledata_text(segment: object, segment_start: int, table_data: object, table_address: int, *,
-                    table_offset: int = 0, limit: int = MAX_SCAN) -> Optional[int]:
+                    table_offset: int = 0, limit: int = MAX_SCAN,
+                    cancelled: Optional[Callable[[], bool]] = None) -> Optional[int]:
     """``moduledata.text`` (the runtime's own text base) for the Go 1.18+ pclntab at ``table_address``.
 
     ``segment`` holds the bytes of a data segment that starts at
@@ -211,13 +235,21 @@ def moduledata_text(segment: object, segment_start: int, table_data: object, tab
     words -- the addresses of the pclntab header and of its function-name
     table -- and accepted only when its ``minpc`` and ``maxpc`` are ``text``
     plus the first and the end-of-text entries of the function table.
-    ``None`` when the table is older than 1.18 or no such moduledata is found.
+    ``None`` when the table is older than 1.18, no such moduledata is found,
+    or the two words occur more than :data:`MAX_NEEDLE_MATCHES` times.  A
+    ``table_address`` that does not fit the table's pointer size, or a
+    ``segment_start`` that is not a non-negative integer, is a
+    :class:`ParseError`.
     """
     table = _Table(table_data, table_offset)
     if not table.relative:
         return None
     size, order = table.size, "little" if table.little else "big"
     mask = (1 << (8 * size)) - 1
+    if isinstance(table_address, bool) or not isinstance(table_address, int) or not 0 <= table_address <= mask:
+        raise ParseError(f"the table address does not fit the table's {size}-byte pointers")
+    if isinstance(segment_start, bool) or not isinstance(segment_start, int) or segment_start < 0:
+        raise ParseError("segment_start must be a non-negative integer")
     names = (table_address + table.word(3)) & mask
     first, last = table.entry_offset(0), table.entry_offset(table.count)
     needle = table_address.to_bytes(size, order) + names.to_bytes(size, order)
@@ -225,10 +257,16 @@ def moduledata_text(segment: object, segment_start: int, table_data: object, tab
     end = min(reader.size, limit)
     position = 0
     hits = 0
+    matches = 0
     while position < end and hits < MAX_MODULEDATA_HITS:
+        if cancelled is not None and cancelled():
+            raise Cancelled("moduledata search cancelled")
         chunk = reader.read(position, min(SCAN_CHUNK + len(needle) - 1, end - position))
         at = chunk.find(needle)
         while 0 <= at < SCAN_CHUNK and hits < MAX_MODULEDATA_HITS:
+            if matches >= MAX_NEEDLE_MATCHES:
+                return None
+            matches += 1
             start = position + at
             if (segment_start + start) % size == 0 and reader.contains(start, (_MD_TEXT + 1) * size):
                 hits += 1
@@ -253,6 +291,8 @@ def find_functions(data: object, names: Sequence[str] = GO_ENTRY_NAMES, *, offse
     """
     if not isinstance(data, (bytes, bytearray, memoryview, PagedSource)):
         return {}
+    if isinstance(data, (bytearray, memoryview)):
+        data = bytes(data)  # copied once here, not by every ByteReader of the candidate tables
     candidates = list(offsets)
     if scan:
         try:

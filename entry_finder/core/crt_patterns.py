@@ -28,7 +28,7 @@ FreeBSD    lib/libc/csu/libc_start1.c: __libc_start1(argc, argv, env, cleanup, m
            newlib crt0: exit(main(argc, argv, env))
 Mach-O     Csu crt1 (pre-LC_MAIN): start -> _start: exit(main(argc, argv, envp, apple))
 MSVC       crt/src/vcruntime/exe_common.inl: __scrt_common_main_seh -> invoke_main -> main/wmain/WinMain/wWinMain;
-           exit(main_result); WinMain((HINSTANCE)&__ImageBase, nullptr, command line, show mode)
+           the result of main goes to exit; WinMain(image base, NULL, command line, show mode)
            crt/src/vcruntime/dll_dllmain.cpp: _DllMainCRTStartup -> dllmain_dispatch -> DllMain;
            when DllMain fails on DLL_PROCESS_ATTACH: DllMain(instance, DLL_PROCESS_DETACH, reserved)
            crt/src/vcruntime/gs_support.c: __security_init_cookie -> GetSystemTimeAsFileTime,
@@ -41,9 +41,9 @@ Rust       library/std/src/rt.rs: main -> std::rt::lang_start(main, argc, argv, 
 D          druntime/src/rt/dmain2.d: C main -> _d_run_main(argc, argv, &_Dmain)
 Delphi     SysInit.pas: the program block (the entry function itself) starts with _InitExe(InitTable)
            (_InitLib for libraries), then runs the begin...end block of the .dpr
-C++Builder RTL source/startup/c0nt.asm (__acrtused): push module_data; jmp __startup / __wstartup
-           (__startupd / __wstartupd for DLLs); MODULE_DATA = {InitStart, InitEnd, ExitStart, ExitEnd,
-           flags, module handle, main / wmain / WinMain / wWinMain / DllEntryPoint, ...} (32-bit words)
+C++Builder RTL source/startup/c0nt.asm: the entry code (__acrtused) passes the address of its module
+           table to __startup / __wstartup (__startupd / __wstartupd for DLLs); word 6 of the table (32-bit
+           words) is main / wmain / WinMain / wWinMain / DllEntryPoint
 Nim        the generated C main -> NimMain -> NimMainInner -> NimMainModule
 Go         src/runtime/proc.go: runtime.main: fn := main_main; fn()
 WDK        GsDriverEntry: __security_init_cookie(); return DriverEntry(DriverObject, RegistryPath)
@@ -634,7 +634,7 @@ _GO_AFTER = ("runtime.unlockOSThread", "runtime.closechan", "runtime.doInit", "r
              "runtime.gcenable", "runtime.main.func1")
 _GO_BEFORE = ("runtime.exit", "runtime.runExitHooks", "runtime.racefini", "runtime.gopark", "runtime.Gosched",
               "runtime.fatalpanic")
-#: WinMain((HINSTANCE)&__ImageBase, NULL, ...) in UCRT, legacy MSVC and MinGW-w64 alike.
+#: WinMain(image base, NULL, ...) in UCRT, legacy MSVC and MinGW-w64 alike.
 _WINMAIN_ARGS = ((0, (IMAGE_BASE,)), (1, (0,)))
 _EFI_SUBSYSTEMS = ("efi-application", "efi-boot-driver", "efi-runtime-driver", "efi-rom")
 _RUST_SIGPIPE = (0, 1, 2, 3)  # sigpipe::DEFAULT, INHERIT, SIG_IGN, SIG_DFL
@@ -893,7 +893,7 @@ DEFAULT_PATTERNS: Tuple[Pattern, ...] = (
                         "as argument 0 of std::rt::lang_start"),
     # Stripped Rust: only reported when the binary shows Rust evidence (Pattern.runtime).  ELF and Mach-O
     # mains take (argc, argv), which rustc's main passes on, so both and the sigpipe constant are required;
-    # Binary Ninja often hides them in PE files (rg.exe: main(argc) only), where the lenient form applies.
+    # Binary Ninja often hides them in PE files (a /MT Rust program's main(argc) only), where the lenient form applies.
     _rust_stripped("rust-stripped", ("elf", "macho"), strict=True),
     _rust_stripped("rust-stripped-pe", ("pe",), strict=False),
     _rust_stripped_debug("rust-stripped-debug", ("elf", "macho"), strict=True),

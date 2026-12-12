@@ -14,11 +14,12 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 import binaryninja as bn
 
 from . import bn_adapter as adapter
+from .core.errors import ParseError
 from .core.models import KIND_D_MAIN, KIND_DELPHI_MAIN, KIND_RUST_MAIN, KINDS, EntryPoint
 from .core.prototypes import canonical_name, prototype
 from .core.report import (MODE_ANNOTATE, MODE_REPORT, RunContext, describe_info, kind_label, markdown_report,
                           plaintext_report, summary_line)
-from .core.serialize import SearchRecord, dumps_record
+from .core.serialize import MAX_LINE, SearchRecord, dumps_record
 
 __all__ = [
     "COMMANDS",
@@ -156,8 +157,15 @@ class Options:
 
 
 def _view_key(bv: Any) -> Any:
+    # A view hashes by its core handle's address, which a view opened later can reuse; the file session id
+    # tells such views apart.
     try:
-        return ("view", hash(bv))
+        session = getattr(getattr(bv, "file", None), "session_id", None)
+    except Exception:
+        session = None
+    session = session if isinstance(session, int) and not isinstance(session, bool) else None
+    try:
+        return ("view", hash(bv), session)
     except TypeError:
         return ("id", id(bv))
 
@@ -188,7 +196,7 @@ def _last_record(bv: Any) -> Tuple[Optional[SearchRecord], str]:
     """The newest search of this view: from this session, else from the database."""
     with _LOCK:
         session = _SESSION.get(_view_key(bv))
-    if session is not None:
+    if session is not None and session[1].view in ("", _record_line(_view_name(bv))):
         return session[1], session[0]
     record = adapter.load_record(bv)
     return record, "saved in the database"
@@ -197,6 +205,12 @@ def _last_record(bv: Any) -> Tuple[Optional[SearchRecord], str]:
 def _view_name(bv: Any) -> str:
     filename = str(getattr(getattr(bv, "file", None), "filename", "") or "")
     return filename.replace("\\", "/").rsplit("/", 1)[-1] or "view"
+
+
+def _record_line(text: object) -> str:
+    """One line a SearchRecord accepts: NUL removed, at most MAX_LINE characters."""
+    line = str(text).replace("\x00", "")
+    return line if len(line) <= MAX_LINE else line[:MAX_LINE - 3] + "..."
 
 
 def _tell(text: str, *, error: bool = False) -> None:
@@ -319,15 +333,23 @@ class FindTask(bn.BackgroundTaskThread):
         entries = analysis.report.entries
         notes += list(analysis.notes) + list(analysis.report.notes) + list(analysis.info.notes)
         mode = MODE_ANNOTATE if self.annotate else MODE_REPORT
-        root = self._root_label(analysis)
-        self.record = SearchRecord(entries=tuple(entries), mode=mode, threshold=threshold, root=root,
-                                   binary=describe_info(analysis.info), notes=tuple(notes[:64]),
-                                   changes=tuple(c[:1024] for c in changes[:64]), view=_view_name(self.bv))
-        if self.annotate:
-            stored = adapter.store_record(self.bv, self.record)
-            _remember(self.bv, self.record, "saved in the database" if stored else "kept for this session only")
-        else:
-            _remember(self.bv, self.record, "kept for this session only (report-only searches are not saved)")
+        root = _record_line(self._root_label(analysis))
+        try:
+            self.record = SearchRecord(entries=tuple(entries), mode=mode, threshold=threshold, root=root,
+                                       binary=_record_line(describe_info(analysis.info)),
+                                       notes=tuple(_record_line(n) for n in notes[:64]),
+                                       changes=tuple(_record_line(c) for c in changes[:64]),
+                                       view=_record_line(_view_name(self.bv)))
+        except ParseError as exc:
+            # The annotation (if any) is already committed: report it even when the search cannot be recorded.
+            adapter.log("warn", f"the search could not be recorded, so Show Last Results will not show it: {exc}")
+            self.record = None
+        if self.record is not None:
+            if self.annotate:
+                stored = adapter.store_record(self.bv, self.record)
+                _remember(self.bv, self.record, "saved in the database" if stored else "kept for this session only")
+            else:
+                _remember(self.bv, self.record, "kept for this session only (report-only searches are not saved)")
         found = "; ".join(summary_line(e) for e in self.accepted) or "no entry point above the threshold"
         adapter.log("info", f"{len(entries)} entry point(s), {analysis.functions_read} function(s) read: {found}")
         if self.options.show_report:
@@ -425,11 +447,18 @@ def annotate_current_function(bv: Any, func: Any) -> Optional[adapter.ApplySumma
     kind = MANUAL_KINDS[picked]
     entry = EntryPoint(addr=start, kind=kind, name=canonical_name(kind), prototype=_manual_prototype(kind),
                        confidence=1.0, crt="chosen by the user", pattern="manual",
-                       current_name=str(getattr(func, "name", "") or ""),
+                       current_name=adapter._text(getattr(func, "name", None)),
                        evidence=("chosen with Main Finder > Annotate Current Function As...",))
-    options = Options.from_settings(bv)
-    summary = adapter.apply_entry_points(bv, [entry], rename=options.rename, prototypes=options.prototypes,
-                                         comments=options.comments, tags=options.tags)
+    if not _claim(bv):
+        _tell("A Main Finder search is running for this view. Wait for it to finish, or cancel it, before "
+              "annotating.")
+        return None
+    try:
+        options = Options.from_settings(bv)
+        summary = adapter.apply_entry_points(bv, [entry], rename=options.rename, prototypes=options.prototypes,
+                                             comments=options.comments, tags=options.tags)
+    finally:
+        _release(bv)
     done = "; ".join(summary.changes) or "nothing needed to change"
     _tell(f"Annotated {start:#x} as {entry.name} ({kind_label(kind)}): {done}.")
     return summary

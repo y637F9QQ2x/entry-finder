@@ -1,10 +1,10 @@
-"""Build fake functions from Binary Ninja's MLIL listing, as ``get_il``/the MLIL view prints it.
+"""Build fake functions from a listing in the text form of Binary Ninja's MLIL view.
 
-A listing is copied verbatim from Binary Ninja 6.0 (one instruction per line:
-``address  text``, in MLIL instruction order).  The basic blocks come from the
-listing itself -- the ``goto N`` / ``if (...) then A else B`` targets are
-instruction indices -- so the extractor sees the same execution order as in
-Binary Ninja.  Expressions are rebuilt as far as the extractor reads them:
+The tests write their listings by hand (see ``toolchain_views.flow``), one
+instruction per line: ``address  text``, in MLIL instruction order.  The basic
+blocks come from the listing itself -- the ``goto N`` / ``if (...) then A else B``
+targets are instruction indices -- so the extractor sees an execution order as
+Binary Ninja would show it.  Expressions are rebuilt as far as the extractor reads them:
 constants, variables (stack variables when the caller says so), ``&var``,
 loads, ``sx``/``zx``, ``+``/``-``, calls and returns; anything else (stores,
 comparisons, ``gsbase->...``) becomes an operation the extractor ignores.

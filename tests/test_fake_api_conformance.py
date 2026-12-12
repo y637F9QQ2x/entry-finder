@@ -67,6 +67,7 @@ CLASS_ATTRIBUTES = {
                                       "segments", "sections", "entry_point", "entry_function", "address_size",
                                       "analysis_progress", "view"],
     ("binaryview.py", "AnalysisProgress"): ["state", "count", "total"],
+    ("filemetadata.py", "FileMetadata"): ["session_id"],
     ("binaryview.py", "TagType"): ["name", "icon"],
     ("binaryview.py", "Tag"): ["data"],
     ("basicblock.py", "BasicBlock"): ["start", "end", "outgoing_edges"],

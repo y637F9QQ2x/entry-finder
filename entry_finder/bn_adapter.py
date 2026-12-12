@@ -23,7 +23,7 @@ import binaryninja as bn
 
 from .core import binfmt, gopclntab, runtimes
 from .core.crt_patterns import SELF_NAMES
-from .core.errors import ParseError
+from .core.errors import Cancelled, ParseError
 from .core.matcher import MatchReport, analyze
 from .core.models import DEFAULT_LIMITS, MAX_ADDRESS, BinaryInfo, Call, EntryPoint, Limits, Ref
 from .core.names import is_auto_name, name_matches
@@ -33,6 +33,7 @@ from .core.report import comment_text, kind_label, merge_comment
 from .core.serialize import SearchRecord, dumps_record, dumps_results, loads_record
 
 __all__ = [
+    "LEGACY_METADATA_KEYS",
     "LOGGER_NAME",
     "METADATA_KEY",
     "TAG_TYPE",
@@ -59,7 +60,11 @@ __all__ = [
 ]
 
 LOGGER_NAME = "Main Finder"
-METADATA_KEY = "entry_finder.results"
+#: Where the newest search of a view is stored (an ``entry-finder/2`` JSON document).
+METADATA_KEY = "entry_finder.state"
+#: Keys of earlier versions, read when :data:`METADATA_KEY` is missing and removed when the next search is
+#: stored, so that a database saved by an earlier version keeps its results.
+LEGACY_METADATA_KEYS: Tuple[str, ...] = ("entry_finder.results",)
 TAG_TYPE = "Main Finder"
 TAG_ICON = "\U0001F6A9"  # triangular flag
 MAX_RAW_SIZE = 1 << 40  # headers are read lazily, page by page
@@ -406,7 +411,8 @@ def _data_segments(bv: Any) -> List[Tuple[int, int]]:
     return sorted(out)
 
 
-def _go_tables(bv: Any, sections: Dict[str, Any]) -> Iterator[Tuple[int, PagedSource]]:
+def _go_tables(bv: Any, sections: Dict[str, Any],
+               cancelled: Optional[Callable[[], bool]] = None) -> Iterator[Tuple[int, PagedSource]]:
     """(address, source) of each pclntab of ``bv``: its section, else headers found in the data segments."""
     for name in _GO_SECTIONS:
         section = sections.get(name)
@@ -421,17 +427,21 @@ def _go_tables(bv: Any, sections: Dict[str, Any]) -> Iterator[Tuple[int, PagedSo
         budget -= length
         segment = _source(bv, start, length, GO_PAGE)
         try:
-            offsets = gopclntab.find_tables(segment)
+            offsets = gopclntab.find_tables(segment, cancelled=cancelled)
+        except Cancelled:
+            return
         except ParseError:
             continue
         for offset in offsets:
             yield start + offset, _source(bv, start + offset, length - offset, GO_PAGE)
 
 
-def _go_bases(bv: Any, address: int, table: PagedSource, sections: Dict[str, Any]) -> List[Tuple[str, Optional[int]]]:
+def _go_bases(bv: Any, address: int, table: PagedSource, sections: Dict[str, Any],
+              cancelled: Optional[Callable[[], bool]] = None) -> List[Tuple[str, Optional[int]]]:
     """Text bases to decode a pclntab with, best first (see :mod:`.core.gopclntab`).
 
     Before Go 1.18 the entries are absolute: ``[("absolute entries", None)]``.
+    :class:`~.core.errors.Cancelled` is passed on.
     """
     header = gopclntab.header_text_start(table)
     if header is None:
@@ -444,7 +454,10 @@ def _go_bases(bv: Any, address: int, table: PagedSource, sections: Dict[str, Any
         length = min(length, budget)
         budget -= length
         try:
-            text = gopclntab.moduledata_text(_source(bv, start, length, GO_PAGE), start, table, address)
+            text = gopclntab.moduledata_text(_source(bv, start, length, GO_PAGE), start, table, address,
+                                             cancelled=cancelled)
+        except Cancelled:
+            raise
         except ParseError:
             continue
         if text is not None:
@@ -484,33 +497,41 @@ def _go_problem(bv: Any, found: Dict[str, int]) -> str:
     return ""
 
 
-def go_symbols(bv: Any, info: Optional[BinaryInfo] = None, notes: Optional[List[str]] = None) -> Dict[str, int]:
+def go_symbols(bv: Any, info: Optional[BinaryInfo] = None, notes: Optional[List[str]] = None,
+               cancelled: Optional[Callable[[], bool]] = None) -> Dict[str, int]:
     """``main.main`` and ``runtime.main`` from the Go pclntab of ``bv`` (``{}`` for other binaries).
 
     Go 1.18+ tables are decoded with the runtime's own text base when its
     ``moduledata`` is found, else with the header's textStart (when it is
     executable) or the text section's address; a result whose addresses do
     not fit the view (see :func:`_go_problem`) is dropped and explained in
-    ``notes``.
+    ``notes``.  When ``cancelled`` returns true the scans stop and ``{}`` is
+    returned.
     """
     sections = _sections(bv)
     if not _looks_like_go(bv, sections, info):
         return {}
     problems: List[str] = []
     seen: Set[int] = set()
-    for address, table in _go_tables(bv, sections):
+    for address, table in _go_tables(bv, sections, cancelled):
+        if cancelled is not None and cancelled():
+            return {}
         if address in seen:
             continue
         seen.add(address)
         if len(seen) > gopclntab.MAX_TABLES:
             break
         try:
-            bases = _go_bases(bv, address, table, sections)
+            bases = _go_bases(bv, address, table, sections, cancelled)
+        except Cancelled:
+            return {}
         except ParseError:
             continue
         for label, base in bases:
             try:
-                found = gopclntab.lookup(table, base=base)
+                found = gopclntab.lookup(table, base=base, cancelled=cancelled)
+            except Cancelled:
+                return {}
             except ParseError:
                 continue
             if "main.main" not in found:
@@ -530,12 +551,13 @@ def go_symbols(bv: Any, info: Optional[BinaryInfo] = None, notes: Optional[List[
 # --------------------------------------------------------------------------- language-runtime evidence
 
 
-def runtime_evidence(bv: Any) -> Tuple[str, ...]:
+def runtime_evidence(bv: Any, cancelled: Optional[Callable[[], bool]] = None) -> Tuple[str, ...]:
     """The language runtimes ``bv`` shows evidence of (``("rust",)`` or ``()``), see :mod:`.core.runtimes`.
 
     Symbols are looked up by name first; then the view's data is scanned for
     the standard library's panic locations, non-executable segments first,
-    at most :data:`MAX_MARKER_SCAN` bytes in all.
+    at most :data:`MAX_MARKER_SCAN` bytes in all.  The scan stops (with
+    ``()``) when ``cancelled`` returns true.
     """
     for name in runtimes.RUST_SYMBOLS:
         if _api(bv, "get_symbols_by_name", name) or _api(bv, "get_symbols_by_name", "_" + name):
@@ -554,8 +576,10 @@ def runtime_evidence(bv: Any) -> Tuple[str, ...]:
         length = min(length, budget)
         budget -= length
         try:
-            if runtimes.find_markers(_source(bv, start, length, GO_PAGE)):
+            if runtimes.find_markers(_source(bv, start, length, GO_PAGE), cancelled=cancelled):
                 return (runtimes.RUST,)
+        except Cancelled:
+            return ()
         except ParseError:  # a segment without file bytes (.bss): nothing to find there
             continue
     return ()
@@ -1169,14 +1193,14 @@ def analyze_view(bv: Any, *, root_function: Any = None, cancelled: Optional[Call
         notes.append(f"the view has no entry function{where}; open the start-up code and use "
                      "Main Finder > Find From Current Function (Report Only)")
     try:
-        symbols = go_symbols(bv, info, notes)
+        symbols = go_symbols(bv, info, notes, cancelled=extractor._cancelled)
     except Exception as exc:  # metadata parsing must not end the search
         log("debug", f"Go pclntab not read: {exc}")
         symbols = {}
     if symbols:
         notes.append("Go: main.main and runtime.main were located through the pclntab")
     report = analyze(entry_calls, None, resolve=extractor.resolve, info=info, entry=root, limits=limits,
-                     symbols=symbols, runtimes=lambda: runtime_evidence(bv))
+                     symbols=symbols, runtimes=lambda: runtime_evidence(bv, extractor._cancelled))
     return ViewAnalysis(report=report, info=info, root=root, functions_read=extractor.functions_read,
                         notes=tuple(notes + extractor.notes), thumb=frozenset(extractor.thumb),
                         created=tuple(extractor.created))
@@ -1249,7 +1273,7 @@ def _replaceable(symbol: Any) -> bool:
 
     User, export and debug-information names are never replaced.  An import
     thunk is replaceable because a found entry point that is one (a ``main``
-    that only jumps to an imported ``Py_Main``) is named after the import
+    that only jumps to an imported ``AppMain``) is named after the import
     by the analysis, not by the program.
     """
     if not getattr(symbol, "auto", False):
@@ -1401,40 +1425,57 @@ def apply_entry_points(bv: Any, entries: Sequence[EntryPoint], *, rename: bool =
 # --------------------------------------------------------------------------- metadata
 
 
-def store_record(bv: Any, record: SearchRecord) -> bool:
-    """Store a search in the view (``entry_finder.results``, an ``entry-finder/2`` document)."""
+def _store(bv: Any, document: Callable[[], str]) -> bool:
+    """Write ``document()`` under :data:`METADATA_KEY`, then drop the keys of earlier versions it replaces."""
     try:
-        bv.store_metadata(METADATA_KEY, dumps_record(record))
-        return True
+        bv.store_metadata(METADATA_KEY, document())
     except Exception as exc:
         log("warn", f"could not store the results in the view: {exc}")
         return False
+    for key in LEGACY_METADATA_KEYS:
+        try:
+            bv.query_metadata(key)
+        except Exception:  # KeyError: nothing stored under the old key
+            continue
+        try:
+            bv.remove_metadata(key)
+        except Exception as exc:  # the new key is written; an old one left behind is only shadowed
+            log("debug", f"could not remove the old results ({key}): {exc}")
+    return True
+
+
+def store_record(bv: Any, record: SearchRecord) -> bool:
+    """Store a search in the view (:data:`METADATA_KEY`, an ``entry-finder/2`` document)."""
+    return _store(bv, lambda: dumps_record(record))
 
 
 def load_record(bv: Any) -> Optional[SearchRecord]:
-    """The search stored in the view, or ``None`` (nothing stored, or unreadable)."""
-    try:
-        stored = bv.query_metadata(METADATA_KEY)
-    except KeyError:
-        return None
-    except Exception as exc:
-        log("warn", f"could not read the stored results: {exc}")
-        return None
-    try:
-        return loads_record(stored)
-    except ParseError as exc:
-        log("warn", f"ignoring unreadable stored results: {exc}")
-        return None
+    """The search stored in the view, or ``None`` (nothing stored, or unreadable).
+
+    :data:`METADATA_KEY` is read first; only when it is missing are the keys
+    of earlier versions (:data:`LEGACY_METADATA_KEYS`) read, so results saved
+    by an earlier version are still shown.  A document that cannot be read
+    (damaged, or written by a newer version) is logged and ignored.
+    """
+    for key in (METADATA_KEY,) + LEGACY_METADATA_KEYS:
+        try:
+            stored = bv.query_metadata(key)
+        except KeyError:
+            continue
+        except Exception as exc:
+            log("warn", f"could not read the stored results: {exc}")
+            return None
+        try:
+            return loads_record(stored)
+        except ParseError as exc:
+            log("warn", f"ignoring unreadable stored results ({key}): {exc}")
+            return None
+    return None
 
 
 def store_results(bv: Any, entries: Sequence[EntryPoint]) -> bool:
     """Store bare entries (an ``entry-finder/1`` document)."""
-    try:
-        bv.store_metadata(METADATA_KEY, dumps_results(list(entries)))
-        return True
-    except Exception as exc:
-        log("warn", f"could not store the results in the view: {exc}")
-        return False
+    return _store(bv, lambda: dumps_results(list(entries)))
 
 
 def load_results(bv: Any) -> Optional[Tuple[EntryPoint, ...]]:

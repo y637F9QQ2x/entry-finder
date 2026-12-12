@@ -4,8 +4,8 @@ import random
 
 import pytest
 
-from entry_finder.core import gopclntab
-from entry_finder.core.errors import ParseError
+from entry_finder.core import gopclntab, runtimes
+from entry_finder.core.errors import Cancelled, ParseError
 from entry_finder.core.reader import PagedSource
 from headers import build_moduledata, build_pclntab
 
@@ -133,10 +133,115 @@ def test_find_functions_through_a_paged_source():
     assert gopclntab.find_functions(PagedSource(broken, 0x10000)) == {}
 
 
+def test_find_functions_copies_a_buffer_once(monkeypatch):
+    table = bytes(16) + build_pclntab(FUNCTIONS)
+    seen = []
+
+    class Recording(gopclntab.ByteReader):
+        __slots__ = ()
+
+        def __init__(self, data, *, little=True):
+            seen.append(type(data))
+            super().__init__(data, little=little)
+
+    monkeypatch.setattr(gopclntab, "ByteReader", Recording)
+    assert gopclntab.find_functions(memoryview(table), offsets=(0, 4, 8))["main.main"] == 0x4A1B20
+    # the scan and every candidate table read the one copy made up front, never the memoryview itself
+    assert len(seen) >= 5 and all(kind is bytes for kind in seen)
+    seen.clear()
+    assert gopclntab.find_functions(bytearray(table), offsets=(0, 4, 8))["main.main"] == 0x4A1B20
+    assert seen and all(kind is bytes for kind in seen)
+
+
+def test_a_function_count_beyond_the_function_table_is_rejected_up_front():
+    table = bytearray(build_pclntab(FUNCTIONS))
+    table[8:16] = (4_000_000).to_bytes(8, "little")  # MAX_FUNCTIONS: accepted by the header check
+    functab = int.from_bytes(table[8 + 7 * 8:8 + 8 * 8], "little")
+    polls = []
+    with pytest.raises(ParseError, match="shorter than its function count"):
+        gopclntab.lookup(bytes(table[:functab + 64]), text_start=0x401000, cancelled=lambda: polls.append(1))
+    assert polls == []  # raised before the first record was read
+    complete = build_pclntab(FUNCTIONS)
+    with pytest.raises(ParseError, match="shorter than its function count"):
+        gopclntab.lookup(complete[:functab + 2 * len(FUNCTIONS) * 4 - 1], ("absent",))
+
+
+def test_scans_and_lookups_can_be_cancelled(monkeypatch):
+    table = build_pclntab(FUNCTIONS, header_text=0)
+    moduledata = build_moduledata(0x4C0000, table, 0x401000)
+    calls = [
+        lambda cancelled: gopclntab.find_tables(bytes(16) + table, cancelled=cancelled),
+        lambda cancelled: gopclntab.lookup(table, text_start=0x401000, cancelled=cancelled),
+        lambda cancelled: gopclntab.moduledata_text(moduledata, 0x500000, table, 0x4C0000, cancelled=cancelled),
+        lambda cancelled: runtimes.find_markers(b"xx/rustc/yy", cancelled=cancelled),
+    ]
+    for call in calls:
+        with pytest.raises(Cancelled) as raised:
+            call(lambda: True)
+        assert isinstance(raised.value, ParseError)  # callers that skip damaged input stop here too
+    # a callback that never fires changes nothing
+    assert calls[0](lambda: False) == (16,)
+    assert calls[1](lambda: False)["main.main"] == 0x4A1B20
+    assert calls[2](lambda: False) == 0x401000
+    assert calls[3](lambda: False) is True
+    # a lookup polls while it walks the function table, not only before it
+    monkeypatch.setattr(gopclntab, "LOOKUP_POLL", 1)
+    polls = []
+    with pytest.raises(Cancelled):
+        gopclntab.lookup(table, text_start=0x401000, cancelled=lambda: polls.append(1) or len(polls) > 2)
+    assert len(polls) == 3
+
+
+def test_find_tables_checks_magic_runs_inside_the_chunk(monkeypatch):
+    calls = []
+    real = gopclntab._header
+
+    def counting(reader, offset):
+        calls.append(offset)
+        return real(reader, offset)
+
+    monkeypatch.setattr(gopclntab, "_header", counting)
+    assert gopclntab.find_tables(b"\xfb\xff\xff\xff" * (1 << 20)) == ()  # 4 MiB of magic numbers, no header
+    assert len(calls) <= 1  # only a match too close to the end of the data for the in-chunk test
+    calls.clear()
+    good = build_pclntab(FUNCTIONS)
+    assert gopclntab.find_tables(b"\xfb\xff\xff\xff" * 64 + good) == (256,)
+    assert calls == [256]
+
+
+@pytest.mark.parametrize("ptrsize", [4, 8])
+def test_moduledata_text_rejects_addresses_that_do_not_fit(ptrsize):
+    table = build_pclntab(FUNCTIONS, ptrsize=ptrsize, header_text=0)
+    segment = bytes(256)
+    largest = (1 << (8 * ptrsize)) - 1
+    for address in (-1, largest + 1, 0x140000000 if ptrsize == 4 else 1 << 70, True, "0x4c0000", None):
+        with pytest.raises(ParseError, match="does not fit"):  # never OverflowError or TypeError
+            gopclntab.moduledata_text(segment, 0x500000, table, address)
+    for segment_start in ("x", -1, None, False, 1.0):
+        with pytest.raises(ParseError, match="segment_start"):
+            gopclntab.moduledata_text(segment, segment_start, table, 0x4C0000)
+    assert gopclntab.moduledata_text(segment, 0, table, largest) is None  # the largest address fits
+
+
+@pytest.mark.parametrize("ptrsize", [4, 8])
+def test_moduledata_text_caps_needle_matches(monkeypatch, ptrsize):
+    table = build_pclntab(FUNCTIONS, ptrsize=ptrsize, header_text=0)
+    moduledata = build_moduledata(0x4C0000, table, 0x401000, ptrsize=ptrsize)
+    needle = moduledata[:2 * ptrsize]  # the addresses of the pclntab and of its name table
+    assert gopclntab.moduledata_text(bytes(1) + needle * 5000, 0x500000, table, 0x4C0000) is None  # never aligned
+    misaligned = bytes(1) + needle * 10
+    segment = misaligned + bytes(-len(misaligned) % ptrsize) + moduledata
+    assert gopclntab.moduledata_text(segment, 0x500000, table, 0x4C0000) == 0x401000
+    monkeypatch.setattr(gopclntab, "MAX_NEEDLE_MATCHES", 11)
+    assert gopclntab.moduledata_text(segment, 0x500000, table, 0x4C0000) == 0x401000  # the 11th match
+    monkeypatch.setattr(gopclntab, "MAX_NEEDLE_MATCHES", 10)
+    assert gopclntab.moduledata_text(segment, 0x500000, table, 0x4C0000) is None  # misaligned matches count too
+
+
 def test_fuzzed_tables_never_crash():
     rng = random.Random(42)
-    seeds = [build_pclntab(FUNCTIONS, version=v, ptrsize=p) for v in ("1.2", "1.16", "1.20") for p in (4, 8)]
-    for iteration in range(1500):
+    seeds = [build_pclntab(FUNCTIONS, version=v, ptrsize=p) for v in ("1.2", "1.16", "1.18", "1.20") for p in (4, 8)]
+    for iteration in range(2000):
         data = bytearray(seeds[iteration % len(seeds)])
         for _ in range(rng.randint(1, 6)):
             at = rng.randrange(len(data))
