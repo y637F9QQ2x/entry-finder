@@ -8,9 +8,10 @@ rename what it found, set the documented prototype, add a comment with the evide
 there.
 
 Binary Ninja's entry point is usually the runtime's start code (`_start`, `mainCRTStartup`,
-`_DllMainCRTStartup`, `GsDriverEntry`, ...). In a stripped binary the function you want is several calls
-away and has a `sub_` name. Main Finder recognizes the call chain each runtime uses and points at the
-function at its end.
+`_DllMainCRTStartup`, `GsDriverEntry`, ...). In a stripped binary the function you want is often several
+calls away and may only have a `sub_` name. Binary Ninja can detect `main` itself and open a binary there
+(see Prior art); Main Finder recognizes the call chain each runtime uses and points at the function at its
+end.
 
 ## Installation
 
@@ -245,29 +246,58 @@ JSON.
 ## Prior art
 
 Finding a program's own entry point behind the runtime's start-up code, and Go's `main.main` through the
-function table of the Go runtime, are well-established techniques, and Main Finder owes a great deal to the
-projects that made them widely known. With sincere thanks to their authors:
+function table of the Go runtime, are well-established techniques, and the projects and features below overlap
+with what Main Finder does. With sincere thanks to their authors:
 
 - IDA Pro by Hex-Rays (commercial) identifies the compiler with startup signatures applied to the entry point
   and recognizes `main()` with a per-compiler algorithm stored in its signature files, as described in
-  [IDA F.L.I.R.T. Technology: In-Depth](https://docs.hex-rays.com/user-guide/signatures/flirt/ida-f.l.i.r.t.-technology-in-depth).
+  [IDA F.L.I.R.T. Technology: Beginnings and In-Depth](https://docs.hex-rays.com/user-guide/signatures/flirt/ida-f.l.i.r.t.-technology-in-depth).
+- [radare2](https://github.com/radareorg/radare2) (radareorg, LGPL-3.0) shows a program's `main` with its `iM`
+  command. In ELF and PE files it recognizes the start-up code at the entry point by its byte patterns, and it
+  also uses symbols and, in Mach-O files, the `LC_MAIN` load command. [Rizin](https://github.com/rizinorg/rizin)
+  (rizinorg, LGPL-3.0) has this detection as well.
+- [Windows Driver Analyzer](https://github.com/shareef12/driveranalyzer) by shareef12 (MIT), a Binary Ninja
+  extension, takes `DriverEntry` from the compiler's start-up code at the entry point, names it, and labels the
+  driver's IRP dispatch routines and the handlers of the IOCTLs it detects.
+- [bn-uefi-helper](https://github.com/zznop/bn-uefi-helper) by Brandon Miller (zznop), a Binary Ninja extension
+  for UEFI firmware (MIT), applies the UEFI entry point prototype to a module's entry point function and passes
+  the types of `ImageHandle` and `SystemTable` on to the functions the entry point calls with them.
+- Binary Ninja itself (Vector 35) detects a program's `main` when a binary is opened and navigates there instead
+  of the entry point (the setting "Navigate to Programmer's Main", `ui.files.navigation.preferMain`, on by
+  default, with the symbol lists `analysis.mainFunctionDetection.mainSymbols` and
+  `analysis.mainFunctionDetection.exitSymbols`). Its built-in EFI Resolver names a UEFI module's entry function
+  `_ModuleEntry` and applies the entry point prototype, and its bundled WARP signature libraries for C runtimes
+  (such as `msvcrt.warp` and `libc6.warp`) can name start-up functions such as `__scrt_common_main_seh` and
+  `__libc_start_main`. Main Finder uses those names wherever they exist.
 - [GoReSym](https://github.com/mandiant/GoReSym) by Mandiant (MIT License) recovers function names and
   addresses, types, source file paths and the compiler version from Go binaries, stripped or not.
 - [redress](https://github.com/goretk/redress) by the goretk project (AGPL-3.0) reconstructs symbols, types and
   packages from stripped Go binaries.
+- [Ghidra](https://github.com/NationalSecurityAgency/ghidra) by the National Security Agency (Apache-2.0)
+  recovers function symbols and type information from Go binaries with its Golang Symbols analyzer.
+- Binary Ninja extensions restore Go function names, `main.main` among them, from the pclntab:
+  [Golang Symbol Restore](https://github.com/d-we/binja-golang-symbol-restore) by Daniel Weber (MIT),
+  [Golang Symbol Restore 1.18+](https://github.com/scmerrill/golang_1_18_restore_names) by Spencer Merrill
+  (MIT), [GoLang binary parser](https://github.com/dipusone/golang_pclntab_parser) by Jacopo Ferrigno (MIT),
+  which also recovers Go types, and [GO Loader Assist](https://github.com/f0rki/bn-goloader) by Michael Rodler
+  (MIT). [Add GoReSym Info](https://github.com/xusheng6/binja-GoReSym) by Xusheng (MIT) applies GoReSym's
+  results to a Binary Ninja view.
 - [Go Metadata Recovery](https://github.com/y637F9QQ2x/go-recover) (MIT), another extension of this suite,
-  recovers far more of the Go runtime's metadata in Binary Ninja: function names, struct types and build
-  information. Main Finder reads only `main.main` and `runtime.main` from the pclntab.
-- Binary Ninja itself (Vector 35) already names `main` in many dynamically linked ELF programs, and its
-  signature libraries name many C runtime functions; Main Finder uses those names wherever they exist.
+  recovers Go function names, struct types and build information in Binary Ninja. Main Finder reads only
+  `main.main` and `runtime.main` from the pclntab.
 
-Main Finder is a modest, independent helper that covers only a small part of what these tools do.
+Main Finder is a modest, independent helper that covers only a small part of what these tools do. In Binary
+Ninja it follows the start-up call chain of the runtimes listed under "What it recognizes" from the entry point
+to the program's own entry point, reports the evidence and a confidence for each result, and can name, type,
+comment and tag what it finds.
+
 No code from these projects is used; this implementation follows the public documentation and sources of the
 runtimes and file formats involved: the runtime sources listed in `entry_finder/core/crt_patterns.py`, the
 pclntab layout described in Go's `src/debug/gosym/pclntab.go` and `src/runtime/symtab.go` (BSD-3-Clause), the
 Itanium C++ ABI and Rust symbol-mangling rules, the Microsoft PE/COFF specification, the System V ELF ABI and
-`<mach-o/loader.h>`. Main Finder is not affiliated with or endorsed by Hex-Rays, Mandiant, the goretk project
-or Vector 35.
+`<mach-o/loader.h>`. Main Finder is not affiliated with or endorsed by Hex-Rays, the radare2 or Rizin projects,
+Mandiant, the goretk project, the National Security Agency, Vector 35 or the authors of the third-party
+extensions named above.
 
 ## Development
 

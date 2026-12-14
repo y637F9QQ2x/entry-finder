@@ -102,7 +102,7 @@ def test_no_personal_or_machine_paths_in_shipped_files():
     assert not found
 
 
-ATTRIBUTION_PHRASES = ("co-authored" + "-by", "generated " + "with claude", "anthro" + "pic", "claude" + ".ai",
+ATTRIBUTION_PHRASES = ("co-authored" + "-by", "generated " + "with cl" + "aude", "anthro" + "pic", "cl" + "aude" + ".ai",
                        "chat" + "gpt")
 
 

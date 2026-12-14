@@ -98,7 +98,7 @@ def test_name_and_description(manifest):
 
 def test_version(manifest):
     version = manifest["version"]
-    assert VERSION_RE.match(version) and version == "1.0.1"
+    assert VERSION_RE.match(version) and version == "1.0.2"
     from entry_finder import __version__
 
     assert __version__ == version
@@ -152,12 +152,18 @@ def test_readme_sections_and_prior_art():
                     "## Development", "## License"):
         assert heading in headings, heading
     prior_art = readme.split("\n## Prior art\n", 1)[1].split("\n## ", 1)[0]
-    for credited in ("IDA Pro", "Hex-Rays", "GoReSym", "Mandiant", "MIT License", "redress", "goretk", "AGPL-3.0",
-                     "Go Metadata Recovery", "Vector 35"):
+    for credited in ("IDA Pro", "Hex-Rays", "radare2", "Rizin", "LGPL-3.0", "Windows Driver Analyzer", "shareef12",
+                     "bn-uefi-helper", "Brandon Miller", "Navigate to Programmer's Main", "EFI Resolver", "WARP",
+                     "GoReSym", "Mandiant", "MIT License", "redress", "goretk", "AGPL-3.0", "Ghidra",
+                     "National Security Agency", "Apache-2.0", "Golang Symbol Restore", "Daniel Weber",
+                     "Golang Symbol Restore 1.18+", "Spencer Merrill", "GoLang binary parser", "Jacopo Ferrigno",
+                     "GO Loader Assist", "Michael Rodler", "Add GoReSym Info", "Xusheng", "Go Metadata Recovery",
+                     "Vector 35"):
         assert credited in prior_art, credited
     assert "No code from these projects is used" in prior_art and "not affiliated with or endorsed by" in prior_art
     for claim in ("the first", "the only", "best", "better", "faster", "superior", "unlike"):
         assert claim not in prior_art.lower(), claim
+    assert "\u2014" not in readme and "\u2013" not in readme  # no em-dash or en-dash
     for variable in ("MAIN_FINDER_SAMPLES", "BN_PYTHON_API"):
         assert variable in readme, variable
 
