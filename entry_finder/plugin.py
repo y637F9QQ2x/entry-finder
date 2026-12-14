@@ -186,10 +186,12 @@ def _release(bv: Any) -> None:
 
 
 def _remember(bv: Any, record: SearchRecord, where: str) -> None:
+    key = _view_key(bv)
     with _LOCK:
+        _SESSION.pop(key, None)  # re-inserted below: the newest search is the last to be evicted
         if len(_SESSION) >= MAX_SESSION_RECORDS:
             _SESSION.pop(next(iter(_SESSION)))
-        _SESSION[_view_key(bv)] = (where, record)
+        _SESSION[key] = (where, record)
 
 
 def _last_record(bv: Any) -> Tuple[Optional[SearchRecord], str]:

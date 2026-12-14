@@ -514,3 +514,35 @@ def test_view_helpers_handle_missing_attributes():
     symbol = Symbol(SymbolType.FunctionSymbol, 0, "short", full_name="full", raw_name="raw")
     assert adapter._symbol_names(symbol) == ("full", ("raw", "short"))
     assert Segment(0, 1).executable
+
+
+def test_cancellation_stops_reading_a_large_function():
+    # A function with thousands of call sites is not read to the end after a cancel.
+    bv = views.elf_glibc_view()
+    func = bv.add_fake_function(0x460000, instructions=[
+        mlil_call(0x460000 + 4 * i, mlil_const_ptr(views.ELF_MAIN)) for i in range(2000)])
+    polls = [0]
+
+    def cancelled():
+        polls[0] += 1
+        return polls[0] > 1
+
+    calls = adapter.CallExtractor(bv, cancelled=cancelled).calls(func)
+    assert len(calls) < 2000 and polls[0] <= 4
+    assert len(adapter.CallExtractor(bv).calls(func)) == 2000
+
+
+def test_a_cancel_during_the_matcher_ends_the_view_analysis(monkeypatch):
+    # every function is read already: only the matcher itself can notice the cancel
+    bv = views.pe_msvc_view()
+    assert adapter.analyze_view(bv).report.entries
+    state = {"cancelled": False}
+    real = adapter.analyze
+
+    def cancel_then_match(*args, **kwargs):
+        state["cancelled"] = True
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(adapter, "analyze", cancel_then_match)
+    analysis = adapter.analyze_view(bv, cancelled=lambda: state["cancelled"])
+    assert analysis.report.entries == () and "the search was cancelled" in analysis.report.notes

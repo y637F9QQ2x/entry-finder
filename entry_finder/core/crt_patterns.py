@@ -396,10 +396,18 @@ class Hop:
 
     @property
     def mapping(self) -> Tuple[Tuple[int, int], ...]:
-        """``passthrough`` and ``pass_map`` as (argument, parameter) pairs, by argument index."""
-        pairs = {p: p for p in self.passthrough}
-        pairs.update(dict(self.pass_map))
-        return tuple(sorted(pairs.items()))
+        """``passthrough`` and ``pass_map`` as (argument, parameter) pairs, by argument index.
+
+        Computed once per hop (the matcher asks for it for every candidate call) and kept
+        outside the dataclass fields, so equality and hashing are unchanged.
+        """
+        cached = self.__dict__.get("_mapping")
+        if cached is None:
+            pairs = {p: p for p in self.passthrough}
+            pairs.update(dict(self.pass_map))
+            cached = tuple(sorted(pairs.items()))
+            object.__setattr__(self, "_mapping", cached)
+        return cached
 
     @property
     def pair(self) -> Tuple[str, Optional[int]]:

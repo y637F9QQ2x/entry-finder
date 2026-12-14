@@ -21,7 +21,7 @@ from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Set,
 
 from .crt_patterns import (DEFAULT_PATTERNS, IMAGE_BASE, PICK_FIRST, ROOT_ENTRY, ROOT_FOUND, ROOT_NAMED, SELF_NAMES,
                            Hop, Pattern, coerce_patterns, is_crt_helper, is_fn_vtable, is_runtime_stub)
-from .errors import ModelError, ParseError
+from .errors import Cancelled, ModelError, ParseError
 from .models import (DEFAULT_LIMITS, KIND_DLLMAIN, KIND_DRIVERENTRY, KIND_GO_MAIN, KIND_MAIN, KINDS,
                      MAX_ALTERNATIVES, MAX_EVIDENCE, MAX_EVIDENCE_LENGTH, SLOT_ORDER, BinaryInfo, Call, EntryPoint,
                      Limits, Ref, check_address, kind_slot, parse_calls, to_ref)
@@ -61,6 +61,7 @@ MAX_SYMBOLS = 64
 MAX_RUNTIMES = 16
 EXCLUDE_BUDGET = 32        # functions read per exclusion or reach check
 _NAME_CACHE_LIMIT = 65536
+_CANCEL_POLL = 64  # candidates between two polls of the cancellation callback
 #: Calls of a DLL or driver entry that show it is runtime start-up code rather than the user's entry point.
 _STUB_SIGNS = ("_initterm", "_initterm_e", "_CRT_INIT", "__security_init_cookie", "WdfVersionBind",
                "__scrt_initialize_crt", "_pei386_runtime_relocator", "dllmain_dispatch", "__DllMainCRTStartup",
@@ -246,8 +247,10 @@ class _Analysis:
     """One analysis run: the lazily resolved call graph, name caches and notes."""
 
     def __init__(self, resolve: Any, limits: Limits, info: Optional[BinaryInfo] = None,
-                 symbols: Optional[Dict[str, int]] = None, runtimes: Any = None) -> None:
+                 symbols: Optional[Dict[str, int]] = None, runtimes: Any = None,
+                 cancelled: Optional[Callable[[], Any]] = None) -> None:
         self.limits = limits
+        self._cancelled = cancelled
         self.info = info
         self.symbols = symbols or {}
         self._runtime_source = runtimes
@@ -259,7 +262,13 @@ class _Analysis:
         self._normalized: Dict[str, str] = {}
         self._helpers: Dict[str, bool] = {}
         self._reach_cache: Dict[Tuple[Any, ...], _Reach] = {}
+        self._dispatcher_cache: Dict[Tuple[Any, ...], bool] = {}
         self.notes: List[str] = []
+
+    def check(self) -> None:
+        """Raise :class:`Cancelled` when the caller's ``cancelled`` callback says so."""
+        if self._cancelled is not None and self._cancelled():
+            raise Cancelled("the search was cancelled")
 
     # ------------------------------------------------------------------ bookkeeping
 
@@ -459,6 +468,7 @@ class _Analysis:
         """
         fallback: Optional[_Hit] = None
         for level, members in self.levels(start, depth):
+            self.check()
             if hop.names:
                 for fn, calls in members:
                     if calls:
@@ -470,6 +480,7 @@ class _Analysis:
             for fn, calls in members:
                 if not calls:
                     continue
+                self.check()
                 hit, settled = self._structural_in(fn, level, calls, hop)
                 if hit is None:
                     continue
@@ -704,11 +715,23 @@ class _Analysis:
         the retry calls of :attr:`Hop.retry`.
         """
         fn = self.fn_for_call(call)
-        own = self.calls(fn) if fn is not None else None
-        if not own:
+        if fn is None:
             return False
-        through = {_key(c.target) for c in own if (c.target.addr or c.target.name) and _maps(c, hop)}
-        return len(through) >= 2 or self._retry_call(own, hop) is not None
+        # the same target is a candidate in every caller (and every level): decide it once per hop
+        # (the calls of a target never change once read, except that an inline call tree indexed
+        # later takes precedence: the key records which source :meth:`calls` answers from)
+        cache_key = (fn.key, id(fn.inline) if fn.inline is not None else None, fn.key in self._inline, id(hop))
+        cached = self._dispatcher_cache.get(cache_key)
+        if cached is not None:
+            return cached
+        own = self.calls(fn)
+        result = False
+        if own:
+            through = {_key(c.target) for c in own if (c.target.addr or c.target.name) and _maps(c, hop)}
+            result = len(through) >= 2 or self._retry_call(own, hop) is not None
+        if len(self._dispatcher_cache) < _NAME_CACHE_LIMIT:
+            self._dispatcher_cache[cache_key] = result
+        return result
 
     def _retry_hit(self, fn: _Fn, level: int, calls: Tuple[Call, ...], hop: Hop) -> Optional[_Hit]:
         call = self._retry_call(calls, hop)
@@ -741,7 +764,9 @@ class _Analysis:
         for window, open_ended in _windows(self, calls, hop):
             picks: List[_Pick] = []
             keys: Set[Tuple[Any, ...]] = set()
-            for index in window:
+            for count, index in enumerate(window):
+                if not count % _CANCEL_POLL:
+                    self.check()
                 pick = self._candidate(calls, index, hop)
                 if pick is None:
                     continue
@@ -1122,7 +1147,7 @@ def _go_under_c_main(entries: List[EntryPoint]) -> List[EntryPoint]:
 
 def analyze(entry_func_calls: Any, patterns: Any = None, *, resolve: Any = None, info: Optional[BinaryInfo] = None,
             entry: Any = None, limits: Limits = DEFAULT_LIMITS, min_confidence: float = 0.0,
-            symbols: Any = None, runtimes: Any = None) -> MatchReport:
+            symbols: Any = None, runtimes: Any = None, cancelled: Any = None) -> MatchReport:
     """Find every user entry point reachable from the entry function.
 
     ``entry_func_calls``  calls made by the entry function (see :func:`~.models.parse_calls`),
@@ -1140,10 +1165,14 @@ def analyze(entry_func_calls: Any, patterns: Any = None, *, resolve: Any = None,
                           (``("rust",)``), or a callable returning them, called at most once
                           and only when a pattern that needs the evidence matched; patterns
                           with a :attr:`~.crt_patterns.Pattern.runtime` report nothing without it
+    ``cancelled``         optional callable polled during the walk; when it returns true,
+                          :class:`~.errors.Cancelled` is raised
 
     Malformed arguments raise :class:`ParseError`; problems inside resolved
     functions only produce notes.
     """
+    if cancelled is not None and not callable(cancelled):
+        raise ParseError("cancelled must be callable or None")
     if not isinstance(limits, Limits):
         raise ParseError("limits must be a Limits instance")
     if info is not None and not isinstance(info, BinaryInfo):
@@ -1154,7 +1183,7 @@ def analyze(entry_func_calls: Any, patterns: Any = None, *, resolve: Any = None,
     table = DEFAULT_PATTERNS if patterns is None else coerce_patterns(patterns)
     root_calls = None if entry_func_calls is None else parse_calls(entry_func_calls, limits=limits)
     root_ref = to_ref(entry, what="entry", max_name=limits.max_name)
-    work = _Analysis(resolve, limits, info, _symbols(symbols), runtimes)
+    work = _Analysis(resolve, limits, info, _symbols(symbols), runtimes, cancelled)
     root: Optional[_Fn] = None
     if root_calls is not None:
         root_key = _key(root_ref) if root_ref.known else ("root",)

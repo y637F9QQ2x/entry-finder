@@ -70,6 +70,7 @@ TAG_ICON = "\U0001F6A9"  # triangular flag
 MAX_RAW_SIZE = 1 << 40  # headers are read lazily, page by page
 IMAGE_HEADER_READ = 0x10000
 MAX_INSTRUCTIONS = 200_000
+CANCEL_POLL = 256  # instructions (or call sites) between two polls of the cancellation callback
 MAX_NAME = 1024
 MAX_ALIASES = 4
 MAX_CALLEES_PER_SITE = 4
@@ -735,7 +736,9 @@ class CallExtractor:
             instructions = instructions[:self._max_instructions]
         rank = _block_order(mlil, len(instructions))
         context = _Context(list(getattr(func, "parameter_vars", None) or []))
-        for instruction in instructions:
+        for index, instruction in enumerate(instructions):
+            if not index % CANCEL_POLL and self._cancelled():
+                return None  # the search ends: nothing more is read
             operation = _operation(instruction)
             if operation == "MLIL_SET_VAR":
                 context.define(getattr(instruction, "dest", None), instruction)
@@ -744,6 +747,8 @@ class CallExtractor:
                     context.define(var, instruction)
         found: List[Tuple[Tuple[int, int, int], Call]] = []
         for index, instruction in enumerate(instructions):
+            if not index % CANCEL_POLL and self._cancelled():
+                return None
             operation = _operation(instruction)
             if operation == "MLIL_SET_VAR":
                 self._record_store(instruction, context.stores)
@@ -806,7 +811,9 @@ class CallExtractor:
             if address is not None:
                 sites.append(address)
         calls: List[Call] = []
-        for address in sorted(set(sites))[:self._limits.max_calls]:
+        for count, address in enumerate(sorted(set(sites))[:self._limits.max_calls]):
+            if not count % CANCEL_POLL and self._cancelled():
+                break
             callees = _api(self.bv, "get_callees", address, func) or []
             targets = [t for t in (_int(c) for c in callees[:MAX_CALLEES_PER_SITE]) if t is not None]
             if not targets:
@@ -1199,8 +1206,12 @@ def analyze_view(bv: Any, *, root_function: Any = None, cancelled: Optional[Call
         symbols = {}
     if symbols:
         notes.append("Go: main.main and runtime.main were located through the pclntab")
-    report = analyze(entry_calls, None, resolve=extractor.resolve, info=info, entry=root, limits=limits,
-                     symbols=symbols, runtimes=lambda: runtime_evidence(bv, extractor._cancelled))
+    try:
+        report = analyze(entry_calls, None, resolve=extractor.resolve, info=info, entry=root, limits=limits,
+                         symbols=symbols, runtimes=lambda: runtime_evidence(bv, extractor._cancelled),
+                         cancelled=extractor._cancelled)
+    except Cancelled:
+        report = MatchReport(entries=(), notes=("the search was cancelled",))
     return ViewAnalysis(report=report, info=info, root=root, functions_read=extractor.functions_read,
                         notes=tuple(notes + extractor.notes), thumb=frozenset(extractor.thumb),
                         created=tuple(extractor.created))

@@ -651,3 +651,53 @@ def test_dispatcher_is_excluded_even_when_dllmain_comes_first():
     calls = [(fn(0x180001A00), []), (fn(0x180001500), [param(0), param(1), param(2)], dispatch)]
     best = analyze(calls, [PATTERNS_BY_ID["dllmain"]], resolve=big_user_tree).best
     assert (best.addr, best.confidence) == (user, 0.75)
+
+
+# --------------------------------------------------------------------------- wide pass-through graphs
+
+
+def _pass_through_graph(width: int):
+    """A DLL whose entry function and every callee make ``width`` calls passing (p0, p1, p2) through."""
+    calls = tuple(Call(Ref(addr=0x1000 + i, code=True), args=(param(0), param(1), param(2)))
+                  for i in range(width))
+    info = BinaryInfo(format="pe", image_type="dll", subsystem="gui", bits=64, image_base=0x180000000)
+    return calls, info
+
+
+def test_dispatcher_checks_are_not_repeated_for_every_caller(monkeypatch):
+    # Each target is a dispatcher candidate in every function that calls it: deciding that once per
+    # (target, hop) keeps a wide pass-through graph quadratic instead of cubic in its width.
+    from entry_finder.core import matcher
+    width = 128
+    calls, info = _pass_through_graph(width)
+    count = [0]
+    real = matcher._maps
+
+    def counting(*args, **kwargs):
+        count[0] += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(matcher, "_maps", counting)
+    report = analyze(calls, resolve=lambda ref: calls, info=info, entry=Ref(addr=0x10, code=True))
+    assert report.entries == ()
+    assert count[0] < 8 * width * width  # about 3 * width**2; it was 2.1 million (width**3) before
+
+
+def test_analyze_polls_the_cancellation_callback():
+    from entry_finder.core.errors import Cancelled
+    calls, info = _pass_through_graph(64)
+    polls = [0]
+
+    def cancel_after_a_few_polls():
+        polls[0] += 1
+        return polls[0] > 3
+
+    with pytest.raises(Cancelled):
+        analyze(calls, resolve=lambda ref: calls, info=info, entry=Ref(addr=0x10, code=True),
+                cancelled=cancel_after_a_few_polls)
+    assert polls[0] == 4
+    never = analyze(calls, resolve=lambda ref: calls, info=info, entry=Ref(addr=0x10, code=True),
+                    cancelled=lambda: False)
+    assert never == analyze(calls, resolve=lambda ref: calls, info=info, entry=Ref(addr=0x10, code=True))
+    with pytest.raises(ParseError):
+        analyze(calls, info=info, cancelled="yes")

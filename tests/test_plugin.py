@@ -586,3 +586,18 @@ def test_registered_commands_run(monkeypatch):
     assert commands[FIND]["is_valid"](None) is False
     assert commands[EXPORT]["action"](bv) is None  # no file chosen
     assert commands[ANNOTATE_AS]["action"](bv, func) is None  # no kind chosen
+
+
+def test_session_records_are_evicted_least_recently_searched_first():
+    views_ = [types.SimpleNamespace(file=types.SimpleNamespace(session_id=f"s{i}", filename=f"v{i}"))
+              for i in range(plugin.MAX_SESSION_RECORDS + 1)]
+    record = object()
+    for view in views_[:plugin.MAX_SESSION_RECORDS]:
+        plugin._remember(view, record, "session")
+    full = set(plugin._SESSION)
+    plugin._remember(views_[1], record, "session")  # a re-search needs no new slot
+    assert set(plugin._SESSION) == full and len(plugin._SESSION) == plugin.MAX_SESSION_RECORDS
+    plugin._remember(views_[-1], record, "session")  # the oldest (views_[0]) goes, not the re-searched one
+    assert plugin._view_key(views_[0]) not in plugin._SESSION
+    assert plugin._view_key(views_[1]) in plugin._SESSION
+    assert list(plugin._SESSION)[-2:] == [plugin._view_key(views_[1]), plugin._view_key(views_[-1])]
