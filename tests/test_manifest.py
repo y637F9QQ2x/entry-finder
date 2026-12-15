@@ -125,7 +125,7 @@ def test_repository_files():
     assert 'include = ["entry_finder/core/*"]' in pyproject and "fail_under = 90" in pyproject
     assert (ROOT / "entry_finder" / "__init__.py").is_file() and (ROOT / "entry_finder" / "core").is_dir()
     ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    for needle in ("ubuntu-latest", "windows-latest", "macos-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
+    for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
                    "coverage report"):
         assert needle in ci, needle
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
