@@ -131,8 +131,9 @@ def test_binary_info_validation_and_shift():
 
 def test_limits_validation():
     assert DEFAULT_LIMITS.max_calls == 4096
-    Limits(max_calls=1, max_args=64, max_nesting=128)
-    for bad in ({"max_calls": 0}, {"max_args": 65}, {"max_nesting": 129}, {"max_functions": True},
+    Limits(max_calls=1, max_args=64, max_nesting=64)  # recursion depth stays within the parser cap of 64
+    for bad in ({"max_calls": 0}, {"max_args": 65}, {"max_nesting": 65}, {"max_nesting": 128},
+                {"max_nesting": 129}, {"max_functions": True},
                 {"max_branches": 1.5}, {"max_name": 4097}, {"max_candidates": 0}, {"max_total_calls": -1}):
         with pytest.raises(ModelError):
             Limits(**bad)

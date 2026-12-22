@@ -47,7 +47,7 @@ from .errors import Cancelled, ParseError
 from .reader import ByteReader, PagedSource
 
 __all__ = ["GO_ENTRY_NAMES", "MAGICS", "find_functions", "find_tables", "header_text_start", "lookup",
-           "moduledata_text"]
+           "moduledata_text", "scan_gap"]
 
 MAGICS: Mapping[int, str] = MappingProxyType({0xFFFFFFFB: "1.2", 0xFFFFFFFA: "1.16", 0xFFFFFFF0: "1.18",
                                               0xFFFFFFF1: "1.20"})
@@ -134,8 +134,14 @@ def _not_a_header(chunk: bytes, at: int) -> bool:
 
 
 def find_tables(data: object, *, start: int = 0, limit: int = MAX_TABLES,
-                cancelled: Optional[Callable[[], bool]] = None) -> Tuple[int, ...]:
-    """Offsets of plausible pclntab headers in ``data`` (bytes or a :class:`~.reader.PagedSource`)."""
+                cancelled: Optional[Callable[[], bool]] = None,
+                unreadable: Optional[List[int]] = None) -> Tuple[int, ...]:
+    """Offsets of plausible pclntab headers in ``data`` (bytes or a :class:`~.reader.PagedSource`).
+
+    A chunk that cannot be read (a page of a :class:`~.reader.PagedSource`
+    raised) is skipped, so the headers of the other chunks are still found;
+    the start offset of each skipped chunk is appended to ``unreadable``.
+    """
     reader = ByteReader(data)  # type: ignore[arg-type]
     end = min(reader.size, start + MAX_SCAN)
     found: List[int] = []
@@ -143,7 +149,13 @@ def find_tables(data: object, *, start: int = 0, limit: int = MAX_TABLES,
     while position < end and len(found) < limit:
         if cancelled is not None and cancelled():
             raise Cancelled("pclntab scan cancelled")
-        chunk = reader.read(position, min(SCAN_CHUNK + 8, end - position))
+        try:
+            chunk = reader.read(position, min(SCAN_CHUNK + 8, end - position))
+        except ParseError:
+            if unreadable is not None:
+                unreadable.append(position)
+            position += SCAN_CHUNK
+            continue
         hits = []
         for magic in _MAGIC_BYTES:
             at = chunk.find(magic)
@@ -160,6 +172,15 @@ def find_tables(data: object, *, start: int = 0, limit: int = MAX_TABLES,
                     break
         position += SCAN_CHUNK
     return tuple(found)
+
+
+def scan_gap(unreadable: Sequence[int], size: int, base: int = 0) -> str:
+    """A note on the chunks :func:`find_tables` could not read in ``size`` bytes at ``base`` ("" for none)."""
+    if not unreadable:
+        return ""
+    chunks = -(-min(size, MAX_SCAN) // SCAN_CHUNK)
+    return (f"Go: the pclntab scan could not read {len(unreadable)} of {chunks} chunk(s) of {SCAN_CHUNK} bytes "
+            f"at {base:#x} (first at {base + unreadable[0]:#x}); tables there were not searched")
 
 
 def _text_base(table: _Table, text_start: Optional[int], is_code: Optional[Callable[[int], bool]],
@@ -282,12 +303,14 @@ def moduledata_text(segment: object, segment_start: int, table_data: object, tab
 
 def find_functions(data: object, names: Sequence[str] = GO_ENTRY_NAMES, *, offsets: Sequence[int] = (),
                    scan: bool = True, text_start: Optional[int] = None,
-                   is_code: Optional[Callable[[int], bool]] = None) -> Dict[str, int]:
+                   is_code: Optional[Callable[[int], bool]] = None,
+                   notes: Optional[List[str]] = None) -> Dict[str, int]:
     """Like :func:`lookup` over the first table that names ``names[0]``; ``{}`` when there is none.
 
     ``offsets`` are tried first (a ``.gopclntab`` section, a ``runtime.pclntab``
     symbol); with ``scan`` the data is searched for headers as well.  Never
-    raises: a damaged table is skipped.
+    raises: a damaged table is skipped.  When parts of the data could not be
+    scanned, a line saying so is appended to ``notes``.
     """
     if not isinstance(data, (bytes, bytearray, memoryview, PagedSource)):
         return {}
@@ -295,10 +318,13 @@ def find_functions(data: object, names: Sequence[str] = GO_ENTRY_NAMES, *, offse
         data = bytes(data)  # copied once here, not by every ByteReader of the candidate tables
     candidates = list(offsets)
     if scan:
+        unreadable: List[int] = []
         try:
-            candidates += [o for o in find_tables(data) if o not in candidates]
+            candidates += [o for o in find_tables(data, unreadable=unreadable) if o not in candidates]
         except ParseError:
             pass
+        if unreadable and notes is not None:
+            notes.append(scan_gap(unreadable, len(data)))
     for offset in candidates[:MAX_TABLES * 2]:
         try:
             found = lookup(data, names, offset=offset, text_start=text_start, is_code=is_code)

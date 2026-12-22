@@ -202,3 +202,75 @@ def test_paged_source_read_failures():
         short[0:10:2]
     with pytest.raises(ParseError, match="contiguous"):
         short[3]
+
+
+def test_lc_unixthread_arm64_unified_flavor_is_1_not_7():
+    """ARM_UNIFIED_THREAD_STATE is ARM_THREAD_STATE (1); 7 is ARM_EXCEPTION_STATE64 (xnu thread_status.h)."""
+    state = bytearray(272)
+    state[256:264] = (0x100007F00).to_bytes(8, "little")
+    for cputype in (0x0100000C, 0x0200000C):
+        unified = unixthread(1, bytes(state), header=struct.pack("<II", 6, 68))
+        info = binfmt.parse_header(build_macho(cputype=cputype, entryoff=None, extra=unified))
+        assert info.entry == 0x100007F00 and not info.notes
+    # an exception state (flavor 7: far, esr, exception) before the thread state is skipped, not misread
+    exception = struct.pack("<IIQII", 7, 4, 0x6, 0x92000006, 0x1)
+    plain = struct.pack("<II", 6, 68) + bytes(state)
+    command = struct.pack("<II", 5, 8 + len(exception) + len(plain)) + exception + plain
+    info = binfmt.parse_header(build_macho(cputype=0x0100000C, entryoff=None, extra=command))
+    assert info.entry == 0x100007F00
+    # 32-bit ARM flavor 1 stays the plain arm_thread_state (pc at 60)
+    arm = bytearray(68)
+    arm[60:64] = (0x2001).to_bytes(4, "little")
+    info = binfmt.parse_header(build_macho(bits=32, cputype=12, entryoff=None, extra=unixthread(1, bytes(arm)),
+                                           segments=[("__TEXT", 0x1000, 0x4000, 0, 0x4000)]))
+    assert info.entry == 0x2000
+
+
+def test_one_unreadable_import_name_keeps_the_other_libraries():
+    from headers import PE_RDATA_RAW
+    data = bytearray(build_pe(imports=("a.dll", "bad.dll", "ntoskrnl.exe")))
+    struct.pack_into("<I", data, PE_RDATA_RAW + 20 + 12, 0x9000)  # descriptor 1: name outside every section
+    info = binfmt.parse_header(bytes(data))
+    assert info.libraries == ("a.dll", "ntoskrnl.exe") and info.image_type == "driver"
+    assert [n for n in info.notes if "import directory" in n] == [
+        "import directory unreadable in part: 1 library name(s) could not be read (first: descriptor 1: "
+        "RVA 0x9000 is not inside any section)"]
+
+
+def test_one_unreadable_delay_load_name_keeps_the_other_libraries():
+    info = binfmt.parse_header(pe_with(delay=[(1, 0x9000, None), (1, 0x21A0, "NTOSKRNL.exe")]))
+    assert info.libraries == ("kernel32.dll", "ntoskrnl.exe") and info.image_type == "driver"
+    assert any(n.startswith("delay-load import directory unreadable in part: 1 library name(s)")
+               for n in info.notes)
+
+
+def test_delay_load_caps_are_noted(monkeypatch):
+    monkeypatch.setattr(binfmt, "MAX_LIBRARIES", 2)
+    info = binfmt.parse_header(pe_with(delay=[(1, 0x21A0, "a.dll"), (1, 0x21B0, "b.dll")]))
+    assert info.libraries == ("kernel32.dll", "a.dll")
+    assert "more than 2 delay-loaded libraries; the rest are ignored" in info.notes
+    assert "at least 3 imported and delay-loaded libraries; only the first 2 are used" in info.notes
+    monkeypatch.setattr(binfmt, "MAX_LIBRARIES", 256)
+    monkeypatch.setattr(binfmt, "MAX_IMPORT_DESCRIPTORS", 1)
+    info = binfmt.parse_header(pe_with(delay=[(1, 0x21A0, "a.dll"), (1, 0x21B0, "b.dll")]))
+    assert info.libraries == ("kernel32.dll", "a.dll")
+    assert "more than 1 delay-load import descriptors; the rest are ignored" in info.notes
+
+
+def test_notes_are_deduplicated_and_overflow_is_counted():
+    notes = binfmt._Notes()
+    for index in range(binfmt.MAX_NOTES + 4):
+        notes.add(f"note {index}")
+        notes.add(f"note {index}")
+    result = notes.tuple()
+    assert len(result) == binfmt.MAX_NOTES
+    assert result[:-1] == tuple(f"note {index}" for index in range(binfmt.MAX_NOTES - 1))
+    assert result[-1] == "5 further note(s) omitted"
+    full = binfmt._Notes()
+    for index in range(binfmt.MAX_NOTES):
+        full.add(f"note {index}")
+    assert full.tuple() == tuple(f"note {index}" for index in range(binfmt.MAX_NOTES))
+    names = ("caf\xe9.dll", "na\xefve.dll", "kernel32.dll")
+    info = binfmt.parse_header(build_pe(imports=names))
+    assert info.libraries == ("kernel32.dll",)
+    assert info.notes.count("an imported library name is not ASCII") == 1

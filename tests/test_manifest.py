@@ -98,7 +98,7 @@ def test_name_and_description(manifest):
 
 def test_version(manifest):
     version = manifest["version"]
-    assert VERSION_RE.match(version) and version == "1.0.3"
+    assert VERSION_RE.match(version) and version == "1.0.4"
     from entry_finder import __version__
 
     assert __version__ == version
@@ -128,6 +128,7 @@ def test_repository_files():
     for needle in ("ubuntu-latest", "windows-latest", '"3.10"', '"3.11"', '"3.12"', '"3.13"',
                    "coverage report"):
         assert needle in ci, needle
+    assert "macos" not in ci
     release = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
     assert "Vector35/plugin_actions@v1" in release
 

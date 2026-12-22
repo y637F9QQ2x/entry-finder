@@ -291,3 +291,43 @@ def test_moduledata_text_edge_cases(monkeypatch):
     monkeypatch.setattr(gopclntab, "MAX_MODULEDATA_HITS", 1)
     fake = build_moduledata(0x4C0000, table, 0x401000, maxpc=1)
     assert gopclntab.moduledata_text(fake + moduledata, 0x500000, table, 0x4C0000) is None  # hits are capped
+
+
+def test_find_tables_keeps_headers_around_an_unreadable_chunk(monkeypatch):
+    """A page that cannot be read skips its chunk; the headers before and after it are still found."""
+    monkeypatch.setattr(gopclntab, "SCAN_CHUNK", 0x100)
+    table = build_pclntab(FUNCTIONS)
+    data = bytearray(0x1000 + len(table))
+    data[0:len(table)] = table
+    data[0x1000:] = table
+
+    def read(offset, length):
+        if 0x800 <= offset < 0xC00:
+            raise OSError("not backed by file bytes")
+        return bytes(data[offset:offset + length])
+
+    unreadable = []
+    source = PagedSource(read, len(data), page_size=0x100)
+    assert gopclntab.find_tables(source, unreadable=unreadable) == (0, 0x1000)
+    assert unreadable == [0x700, 0x800, 0x900, 0xA00, 0xB00]  # 0x700 reads 8 bytes into the bad page
+    assert gopclntab.find_tables(PagedSource(read, len(data), page_size=0x100)) == (0, 0x1000)
+
+
+def test_find_functions_notes_an_incomplete_scan(monkeypatch):
+    monkeypatch.setattr(gopclntab, "SCAN_CHUNK", 0x100)
+    table = build_pclntab(FUNCTIONS)
+    data = bytes(0x1000) + table
+
+    def read(offset, length):
+        if offset < 0x400:
+            raise OSError("gone")
+        return data[offset:offset + length]
+
+    notes = []
+    found = gopclntab.find_functions(PagedSource(read, len(data), page_size=0x100), notes=notes)
+    assert found["main.main"] == 0x4A1B20
+    assert notes == ["Go: the pclntab scan could not read 4 of 17 chunk(s) of 256 bytes at 0x0 (first at 0x0); "
+                     "tables there were not searched"]
+    assert gopclntab.scan_gap([], 0x1000) == ""
+    notes = []
+    assert gopclntab.find_functions(table, notes=notes)["main.main"] == 0x4A1B20 and notes == []

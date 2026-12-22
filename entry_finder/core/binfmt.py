@@ -19,7 +19,7 @@ whole header.
 from __future__ import annotations
 
 from types import MappingProxyType
-from typing import List, Mapping, Optional, Tuple
+from typing import List, Mapping, Optional, Set, Tuple
 
 from .errors import EntryFinderError, ParseError
 from .models import MAX_ADDRESS, BinaryInfo
@@ -94,8 +94,10 @@ _THREAD_PC = MappingProxyType({
     (_CPU_PPC, 1): (0, 4),           # PPC_THREAD_STATE: srr0
     (_CPU_PPC64, 5): (0, 8),         # PPC_THREAD_STATE64: srr0
 })
-#: Flavors whose state starts with a {flavor, count} header (x86_THREAD_STATE, ARM_UNIFIED_THREAD_STATE).
-_UNIFIED_FLAVORS = frozenset({(_CPU_X86, 7), (_CPU_X86_64, 7), (_CPU_ARM, 7), (_CPU_ARM64, 7), (_CPU_ARM64_32, 7)})
+#: Flavors whose state starts with a {flavor, count} header: x86_THREAD_STATE (7) and, on arm64 and arm64_32,
+#: ARM_UNIFIED_THREAD_STATE, which <mach/arm/thread_status.h> defines as ARM_THREAD_STATE (1); there 7 is
+#: ARM_EXCEPTION_STATE64.  On 32-bit ARM flavor 1 is the plain arm_thread_state.
+_UNIFIED_FLAVORS = frozenset({(_CPU_X86, 7), (_CPU_X86_64, 7), (_CPU_ARM64, 1), (_CPU_ARM64_32, 1)})
 _MH_MAGIC = 0xFEEDFACE
 _MH_CIGAM = 0xCEFAEDFE
 _MH_MAGIC_64 = 0xFEEDFACF
@@ -112,17 +114,30 @@ _PT_INTERP = 3
 
 
 class _Notes:
-    """Bounded list of non-fatal problems found while parsing."""
+    """Bounded list of non-fatal problems found while parsing, without repeats.
+
+    Past :data:`MAX_NOTES` the further notes are counted, and the last slot
+    says how many were omitted.
+    """
 
     def __init__(self) -> None:
         self.items: List[str] = []
+        self.omitted: Set[str] = set()
 
     def add(self, text: str) -> None:
+        text = text[:200]
+        if text in self.items or text in self.omitted:
+            return
         if len(self.items) < MAX_NOTES:
-            self.items.append(text[:200])
+            self.items.append(text)
+        else:
+            self.omitted.add(text)
 
     def tuple(self) -> Tuple[str, ...]:
-        return tuple(self.items)
+        if not self.omitted:
+            return tuple(self.items)
+        omitted = len(self.omitted) + len(self.items) - (MAX_NOTES - 1)
+        return tuple(self.items[:MAX_NOTES - 1]) + (f"{omitted} further note(s) omitted",)
 
 
 def detect_format(data: bytes) -> str:
@@ -222,6 +237,7 @@ def _rva_to_offset(rva: int, sections: List[Tuple[int, int, int, int]], layout: 
 def _pe_imports(reader: ByteReader, layout: str, rva: int, sections: List[Tuple[int, int, int, int]],
                 notes: _Notes) -> Tuple[str, ...]:
     names: List[str] = []
+    skipped, first = 0, ""
     if rva == 0:
         return ()
     try:
@@ -237,7 +253,12 @@ def _pe_imports(reader: ByteReader, layout: str, rva: int, sections: List[Tuple[
             name_rva = reader.u32(descriptor + 12)
             if name_rva == 0:
                 continue
-            text = reader.cstring(_rva_to_offset(name_rva, sections, layout), MAX_LIBRARY_NAME)
+            try:
+                text = reader.cstring(_rva_to_offset(name_rva, sections, layout), MAX_LIBRARY_NAME)
+            except ParseError as exc:
+                skipped += 1
+                first = first or f"descriptor {index}: {exc}"
+                continue
             try:
                 name = text.decode("ascii").strip().lower()
             except UnicodeDecodeError:
@@ -250,6 +271,9 @@ def _pe_imports(reader: ByteReader, layout: str, rva: int, sections: List[Tuple[
                     break
     except ParseError as exc:
         notes.add(f"import directory unreadable: {exc}")
+    if skipped:
+        notes.add(f"import directory unreadable in part: {skipped} library name(s) could not be read "
+                  f"(first: {first})")
     return tuple(names)
 
 
@@ -257,11 +281,15 @@ def _pe_delay_imports(reader: ByteReader, layout: str, rva: int, sections: List[
                       image_base: int, notes: _Notes) -> Tuple[str, ...]:
     """DLL names of the delay-load import descriptors (``ImgDelayDescr``, 32 bytes each)."""
     names: List[str] = []
+    skipped, first = 0, ""
     if rva == 0:
         return ()
     try:
         table = _rva_to_offset(rva, sections, layout)
-        for index in range(MAX_IMPORT_DESCRIPTORS):
+        for index in range(MAX_IMPORT_DESCRIPTORS + 1):
+            if index == MAX_IMPORT_DESCRIPTORS:
+                notes.add(f"more than {MAX_IMPORT_DESCRIPTORS} delay-load import descriptors; the rest are ignored")
+                break
             descriptor = table + 32 * index
             if reader.read(descriptor, 32) == bytes(32):
                 break
@@ -270,14 +298,23 @@ def _pe_delay_imports(reader: ByteReader, layout: str, rva: int, sections: List[
                 name_rva = (name_rva - image_base) & 0xFFFFFFFF
             if name_rva == 0:
                 continue
-            text = reader.cstring(_rva_to_offset(name_rva, sections, layout), MAX_LIBRARY_NAME)
+            try:
+                text = reader.cstring(_rva_to_offset(name_rva, sections, layout), MAX_LIBRARY_NAME)
+            except ParseError as exc:
+                skipped += 1
+                first = first or f"descriptor {index}: {exc}"
+                continue
             name = text.decode("ascii", "replace").strip().lower()
             if name and name not in names:
                 names.append(name)
                 if len(names) >= MAX_LIBRARIES:
+                    notes.add(f"more than {MAX_LIBRARIES} delay-loaded libraries; the rest are ignored")
                     break
     except ParseError as exc:
         notes.add(f"delay-load import directory unreadable: {exc}")
+    if skipped:
+        notes.add(f"delay-load import directory unreadable in part: {skipped} library name(s) could not be read "
+                  f"(first: {first})")
     return tuple(names)
 
 
@@ -335,7 +372,11 @@ def _parse_pe(reader: ByteReader, layout: str) -> BinaryInfo:
     libraries = _pe_imports(reader, layout, import_rva, sections, notes)
     delay_rva = _directory(reader, directories, rva_count, optional, optional_size, _DIRECTORY_DELAY_IMPORT)
     delayed = _pe_delay_imports(reader, layout, delay_rva, sections, image_base & 0xFFFFFFFF, notes)
-    libraries = (libraries + tuple(name for name in delayed if name not in libraries))[:MAX_LIBRARIES]
+    merged = libraries + tuple(name for name in delayed if name not in libraries)
+    if len(merged) > MAX_LIBRARIES:
+        notes.add(f"at least {len(merged)} imported and delay-loaded libraries; only the first {MAX_LIBRARIES} "
+                  "are used")
+    libraries = merged[:MAX_LIBRARIES]
     clr_rva = _directory(reader, directories, rva_count, optional, optional_size, _DIRECTORY_CLR)
     clr, clr_entry = _pe_clr(reader, layout, clr_rva, sections, notes)
     if machine in _PE_ARM_MACHINES:

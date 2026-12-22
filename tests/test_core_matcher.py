@@ -701,3 +701,19 @@ def test_analyze_polls_the_cancellation_callback():
     assert never == analyze(calls, resolve=lambda ref: calls, info=info, entry=Ref(addr=0x10, code=True))
     with pytest.raises(ParseError):
         analyze(calls, info=info, cancelled="yes")
+
+
+def test_a_function_budget_note_survives_a_full_note_list():
+    """Resolver failures fill the note list; the budget note is still reported, with a count of the rest."""
+    def resolve(ref):
+        if ref.addr == 1:
+            return [(fn(0x1000 + index), []) for index in range(60)]
+        raise RuntimeError(f"boom {ref.addr:#x}")
+
+    from entry_finder.core.matcher import MAX_NOTES
+
+    report = analyze([(fn(1), [])], resolve=resolve, limits=Limits(max_functions=50))
+    assert len(report.notes) == MAX_NOTES
+    assert "stopped reading functions after 50" in report.notes
+    assert report.notes[-1] == "19 further note(s) omitted"  # 49 failures, 30 of them listed
+    assert len(set(report.notes)) == len(report.notes)

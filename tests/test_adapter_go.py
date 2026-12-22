@@ -195,3 +195,19 @@ def test_a_search_cancelled_in_the_go_phase_commits_nothing(monkeypatch):
     assert task.finished and not task.completed and task.record is None
     assert bv.mutations == [] and adapter.load_record(bv) is None and bn.REPORTS == []
     assert any("The search was cancelled" in e[1] for e in bn.LOG if e[0] == "warn")
+
+
+def test_a_partly_unreadable_data_segment_is_still_scanned_and_noted(monkeypatch):
+    """The pclntab before an unreadable part of a segment is found; the gap is logged at warn and noted."""
+    monkeypatch.setattr(gopclntab, "SCAN_CHUNK", 0x10000)
+    bv = cgo_view(gopclntab_section=False)
+    bv.segments[-1] = Segment(BASE + 0x100000, BASE + 0x1A0000, views.DATA)  # bytes end at BASE + 0x180000
+    bv.segments.insert(0, Segment(0x100000, 0x101000, views.DATA))  # no bytes at all (.bss): not noted
+    bn.LOG.clear()
+    notes = []
+    found = adapter.go_symbols(bv, ELF, notes)
+    assert found == {"runtime.main": RUNTIME_MAIN, "main.main": MAIN_MAIN}
+    gap = [n for n in notes if "could not read" in n]
+    assert gap == [f"Go: the pclntab scan could not read 3 of 10 chunk(s) of 65536 bytes at {BASE + 0x100000:#x} "
+                   f"(first at {BASE + 0x170000:#x}); tables there were not searched"]
+    assert any(level == "warn" and text == gap[0] for level, text, *_rest in bn.LOG)

@@ -412,8 +412,8 @@ def _data_segments(bv: Any) -> List[Tuple[int, int]]:
     return sorted(out)
 
 
-def _go_tables(bv: Any, sections: Dict[str, Any],
-               cancelled: Optional[Callable[[], bool]] = None) -> Iterator[Tuple[int, PagedSource]]:
+def _go_tables(bv: Any, sections: Dict[str, Any], cancelled: Optional[Callable[[], bool]] = None,
+               notes: Optional[List[str]] = None) -> Iterator[Tuple[int, PagedSource]]:
     """(address, source) of each pclntab of ``bv``: its section, else headers found in the data segments."""
     for name in _GO_SECTIONS:
         section = sections.get(name)
@@ -427,12 +427,18 @@ def _go_tables(bv: Any, sections: Dict[str, Any],
         length = min(length, budget)
         budget -= length
         segment = _source(bv, start, length, GO_PAGE)
+        unreadable: List[int] = []
         try:
-            offsets = gopclntab.find_tables(segment, cancelled=cancelled)
+            offsets = gopclntab.find_tables(segment, cancelled=cancelled, unreadable=unreadable)
         except Cancelled:
             return
         except ParseError:
             continue
+        text = gopclntab.scan_gap(unreadable, length, start)
+        if text and len(unreadable) * gopclntab.SCAN_CHUNK < length:  # none read: no file bytes (.bss)
+            log("warn", text)
+            if notes is not None:
+                notes.append(text)
         for offset in offsets:
             yield start + offset, _source(bv, start + offset, length - offset, GO_PAGE)
 
@@ -514,7 +520,7 @@ def go_symbols(bv: Any, info: Optional[BinaryInfo] = None, notes: Optional[List[
         return {}
     problems: List[str] = []
     seen: Set[int] = set()
-    for address, table in _go_tables(bv, sections, cancelled):
+    for address, table in _go_tables(bv, sections, cancelled, notes):
         if cancelled is not None and cancelled():
             return {}
         if address in seen:

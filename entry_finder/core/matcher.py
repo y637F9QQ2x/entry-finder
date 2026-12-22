@@ -264,6 +264,8 @@ class _Analysis:
         self._reach_cache: Dict[Tuple[Any, ...], _Reach] = {}
         self._dispatcher_cache: Dict[Tuple[Any, ...], bool] = {}
         self.notes: List[str] = []
+        self._kept: Set[str] = set()
+        self._omitted: Set[str] = set()
 
     def check(self) -> None:
         """Raise :class:`Cancelled` when the caller's ``cancelled`` callback says so."""
@@ -272,10 +274,43 @@ class _Analysis:
 
     # ------------------------------------------------------------------ bookkeeping
 
-    def note(self, text: str) -> None:
+    def note(self, text: str, *, keep: bool = False) -> None:
+        """Add a note once; past :data:`MAX_NOTES` notes are counted as omitted (see :meth:`report_notes`).
+
+        A ``keep`` note (a cap that truncated the search) takes the place of
+        the latest ordinary note when the list is full, so it is never lost.
+        """
         text = _clip(text)
-        if text not in self.notes and len(self.notes) < MAX_NOTES:
-            self.notes.append(text)
+        if text in self.notes or text in self._omitted:
+            return
+        if len(self.notes) >= MAX_NOTES:
+            if not keep or not self._evict():
+                self._omitted.add(text)
+                return
+        self.notes.append(text)
+        if keep:
+            self._kept.add(text)
+
+    def _evict(self) -> bool:
+        """Move the latest ordinary note to the omitted ones (False when every note is a kept one)."""
+        for index in range(len(self.notes) - 1, -1, -1):
+            if self.notes[index] not in self._kept:
+                self._omitted.add(self.notes.pop(index))
+                return True
+        return False
+
+    def report_notes(self) -> Tuple[str, ...]:
+        """The notes, the last one saying how many further notes were omitted when there were too many."""
+        if not self._omitted:
+            return tuple(self.notes)
+        notes = list(self.notes)
+        if len(notes) >= MAX_NOTES:
+            for index in range(len(notes) - 1, -1, -1):
+                if notes[index] not in self._kept:
+                    del notes[index]
+                    break
+        omitted = len(self._omitted) + len(self.notes) - len(notes)
+        return tuple(notes[:MAX_NOTES - 1]) + (f"{omitted} further note(s) omitted",)
 
     def prime(self, key: Tuple[Any, ...], calls: Tuple[Call, ...]) -> None:
         self._calls[key] = calls
@@ -395,7 +430,7 @@ class _Analysis:
         if self._resolve is None:
             return None
         if self._fetched >= self.limits.max_functions:
-            self.note(f"stopped reading functions after {self.limits.max_functions}")
+            self.note(f"stopped reading functions after {self.limits.max_functions}", keep=True)
             return None
         self._fetched += 1
         try:
@@ -1207,7 +1242,7 @@ def analyze(entry_func_calls: Any, patterns: Any = None, *, resolve: Any = None,
             candidates += work.gated(pattern, work.evaluate(pattern, root, root_ref, base))
     resolved = _go_under_c_main(_parent_prototypes(table, _resolve(candidates)))
     entries = sorted((e for e in resolved if e.confidence >= min_confidence), key=_rank)
-    return MatchReport(entries=tuple(entries), notes=tuple(work.notes))
+    return MatchReport(entries=tuple(entries), notes=work.report_notes())
 
 
 def find_entry_points(entry_func_calls: Any, patterns: Any = None, *, resolve: Any = None,

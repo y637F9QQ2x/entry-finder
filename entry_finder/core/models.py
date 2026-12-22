@@ -405,7 +405,7 @@ class Limits:
 
     def __post_init__(self) -> None:
         bounds = (("max_calls", 1_000_000), ("max_args", MAX_ARGS), ("max_name", MAX_NAME_LENGTH),
-                  ("max_nesting", 128), ("max_total_calls", 10_000_000), ("max_functions", 100_000),
+                  ("max_nesting", 64), ("max_total_calls", 10_000_000), ("max_functions", 100_000),
                   ("max_candidates", 1024), ("max_branches", 256))
         for name, upper in bounds:
             value = getattr(self, name)

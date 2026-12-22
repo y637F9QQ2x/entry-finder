@@ -304,7 +304,7 @@ extensions named above.
 The core (`entry_finder/core`) is plain Python 3.10+ without Binary Ninja imports; `bn_adapter.py` and
 `plugin.py` connect it to Binary Ninja. The tests run without Binary Ninja against a fake API in
 `tests/fake_binaryninja` (whose signatures are compared with the real API sources when an installation is
-found). CI runs them on Linux, Windows and macOS with Python 3.10 to 3.13:
+found). CI runs them on Linux and Windows with Python 3.10 to 3.13:
 
 ```
 python -m pip install pytest "coverage[toml]"
