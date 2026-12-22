@@ -4,10 +4,7 @@ Only this module and ``plugin.py`` import :mod:`binaryninja`.  Every access
 to the API is defensive (``getattr`` with defaults, exceptions caught per
 item) so that one odd function or symbol cannot abort an analysis.
 
-The public functions double as a small scripting API (see the README):
-:func:`analyze_view` searches a view, :func:`apply_entry_points` annotates
-what was found, :func:`load_record` / :func:`store_record` read and write
-the stored search.
+The public functions double as a small scripting API (see the README).
 """
 
 from __future__ import annotations
@@ -25,7 +22,7 @@ from .core import binfmt, gopclntab, runtimes
 from .core.crt_patterns import SELF_NAMES
 from .core.errors import Cancelled, ParseError
 from .core.matcher import MatchReport, analyze
-from .core.models import DEFAULT_LIMITS, MAX_ADDRESS, BinaryInfo, Call, EntryPoint, Limits, Ref
+from .core.models import DEFAULT_LIMITS, MAX_ADDRESS, BinaryInfo, Call, CappedNotes, EntryPoint, Limits, Ref, cap_note
 from .core.names import is_auto_name, name_matches
 from .core.prototypes import candidates_for
 from .core.reader import PagedSource
@@ -111,6 +108,14 @@ _ENTRY_NAMES = frozenset(name for name, _kind in SELF_NAMES)
 def log(level: str, message: str) -> None:
     writer = {"debug": bn.log_debug, "info": bn.log_info, "warn": bn.log_warn, "error": bn.log_error}[level]
     writer(message, LOGGER_NAME)
+
+
+def _where(item: Any) -> str:
+    """A function, call instruction or call-site address as notes name it."""
+    if isinstance(item, int):
+        return f"call {item:#x}"
+    start, at = _int(getattr(item, "start", None)), _int(getattr(item, "address", None))
+    return f"function {start:#x}" if start is not None else "a call" if at is None else f"call {at:#x}"
 
 
 def ui_enabled() -> bool:
@@ -508,12 +513,10 @@ def go_symbols(bv: Any, info: Optional[BinaryInfo] = None, notes: Optional[List[
                cancelled: Optional[Callable[[], bool]] = None) -> Dict[str, int]:
     """``main.main`` and ``runtime.main`` from the Go pclntab of ``bv`` (``{}`` for other binaries).
 
-    Go 1.18+ tables are decoded with the runtime's own text base when its
-    ``moduledata`` is found, else with the header's textStart (when it is
-    executable) or the text section's address; a result whose addresses do
-    not fit the view (see :func:`_go_problem`) is dropped and explained in
-    ``notes``.  When ``cancelled`` returns true the scans stop and ``{}`` is
-    returned.
+    Go 1.18+ tables use the text base of ``moduledata``, else textStart (when
+    executable) or the text section; a result that does not fit the view
+    (:func:`_go_problem`) is dropped and explained in ``notes``.  Cancelled
+    scans return ``{}``.
     """
     sections = _sections(bv)
     if not _looks_like_go(bv, sections, info):
@@ -617,12 +620,8 @@ class _Context:
 class CallExtractor:
     """Reads the calls of Binary Ninja functions (MLIL, or call sites as a fallback) as core :class:`Call` objects.
 
-    Argument values are recovered from constants, from Binary Ninja's data
-    flow, from single definitions of variables (copies of parameters,
-    registers saved across calls, a call's return value), from loads of
-    constant slots (GOT, literal pools, IAT) and from stack addresses.  Jump
-    thunks are followed, ARM/MIPS mode bits are cleared from code pointers,
-    and ``create_functions`` lets the extractor create a user function where a
+    How argument values are recovered: README, "What it recognizes".
+    ``create_functions`` lets the extractor create a user function where a
     followed code pointer has none.
     """
 
@@ -645,11 +644,19 @@ class CallExtractor:
         self.thumb: Set[int] = set()       # code addresses that were reached through odd (Thumb) pointers
         self._pointers: Set[int] = set()   # code passed as data (a function-pointer argument, a loaded slot)
         self.created: List[int] = []       # functions created to follow a code pointer
-        self.notes: List[str] = []
+        self.cap_notes = CappedNotes(16, " of the call reader")
+        self.notes = self.cap_notes.items
 
-    def note(self, text: str) -> None:
-        if text not in self.notes and len(self.notes) < 16:
-            self.notes.append(text)
+    def note(self, text: str) -> bool:
+        return self.cap_notes.add(text)
+
+    def _capped(self, items: List[Any], cap: int, where: Any, what: str) -> List[Any]:
+        """The first ``cap`` items; a cut is noted and logged as a warning."""
+        if len(items) > cap:
+            text = cap_note(_where(where), len(items), what, cap)
+            if self.note(text):
+                log("warn", text)
+        return items[:cap]
 
     # ------------------------------------------------------------------ resolver for the core
 
@@ -736,10 +743,8 @@ class CallExtractor:
         source = getattr(mlil, "instructions", None) if mlil is not None else None
         if source is None:
             return None
-        instructions = list(islice(source, self._max_instructions + 1))
-        if len(instructions) > self._max_instructions:
-            log("debug", f"stopped after {self._max_instructions} instructions of {func.start:#x}")
-            instructions = instructions[:self._max_instructions]
+        instructions = self._capped(list(islice(source, self._max_instructions + 1)), self._max_instructions,
+                                    func, "MLIL instructions")
         rank = _block_order(mlil, len(instructions))
         context = _Context(list(getattr(func, "parameter_vars", None) or []))
         for index, instruction in enumerate(instructions):
@@ -765,6 +770,8 @@ class CallExtractor:
                 position = getattr(instruction, "instr_index", index)
                 found.append(((rank(position if isinstance(position, int) else index), site, index), call))
                 if len(found) >= self._limits.max_calls:
+                    if any(_operation(i) in _CALLS for i in instructions[index + 1:]):
+                        self._capped(found + [None], len(found), func, "calls")
                     break
             elif operation == "MLIL_RET":
                 for value in _items(instruction, "src"):
@@ -791,7 +798,7 @@ class CallExtractor:
             pass
 
     def _call(self, instruction: Any, operation: str, context: _Context, following: Any) -> Call:
-        raw = _items(instruction, "params")[:self._limits.max_args]
+        raw = self._capped(_items(instruction, "params"), self._limits.max_args, instruction, "arguments")
         target = self._target(getattr(instruction, "dest", None), context)
         return Call(target=target, args=tuple(self._fields(self._value(p, context)) for p in raw),
                     site=_int(getattr(instruction, "address", None)), tail=operation in _TAIL_CALLS,
@@ -817,16 +824,17 @@ class CallExtractor:
             if address is not None:
                 sites.append(address)
         calls: List[Call] = []
-        for count, address in enumerate(sorted(set(sites))[:self._limits.max_calls]):
+        for count, address in enumerate(self._capped(sorted(set(sites)), self._limits.max_calls, func, "call sites")):
             if not count % CANCEL_POLL and self._cancelled():
                 break
-            callees = _api(self.bv, "get_callees", address, func) or []
-            targets = [t for t in (_int(c) for c in callees[:MAX_CALLEES_PER_SITE]) if t is not None]
+            callees = list(_api(self.bv, "get_callees", address, func) or [])
+            targets = [t for t in (_int(c) for c in self._capped(callees, MAX_CALLEES_PER_SITE, address, "targets"))
+                       if t is not None]
             if not targets:
                 calls.append(Call(target=Ref(), site=address))
             for target in targets:
                 calls.append(Call(target=self.code_ref(target), site=address))
-        return tuple(calls[:self._limits.max_calls])
+        return tuple(self._capped(calls, self._limits.max_calls, func, "call targets"))
 
     # ------------------------------------------------------------------ expressions
 
@@ -1181,10 +1189,9 @@ def analyze_view(bv: Any, *, root_function: Any = None, cancelled: Optional[Call
     """Run the core matcher on ``bv`` starting at its entry function (or ``root_function``).
 
     ``create_functions`` allows creating user functions at code addresses the
-    walk needs to follow (they are listed in ``created``); otherwise such
-    places produce a note.  Run it inside :func:`undo_group` to make those
-    functions part of the annotation's undo step (the plugin's annotating
-    commands do, and discard the step when nothing reaches the threshold).
+    walk needs to follow (listed in ``created``); otherwise such places
+    produce a note.  Run it inside :func:`undo_group` to make those functions
+    part of the annotation's undo step.
     When the entry function only jumps to the start-up code (an incremental-
     linking thunk), the search starts at the target; the stripped Rust rules
     ask :func:`runtime_evidence` whether the binary contains Rust.
@@ -1219,7 +1226,7 @@ def analyze_view(bv: Any, *, root_function: Any = None, cancelled: Optional[Call
     except Cancelled:
         report = MatchReport(entries=(), notes=("the search was cancelled",))
     return ViewAnalysis(report=report, info=info, root=root, functions_read=extractor.functions_read,
-                        notes=tuple(notes + extractor.notes), thumb=frozenset(extractor.thumb),
+                        notes=tuple(notes) + extractor.cap_notes.lines(), thumb=frozenset(extractor.thumb),
                         created=tuple(extractor.created))
 
 
@@ -1405,12 +1412,9 @@ def apply_entry_points(bv: Any, entries: Sequence[EntryPoint], *, rename: bool =
                        undo: bool = True) -> ApplySummary:
     """Annotate ``bv`` in one undo group: names, prototypes, comments and tags for each entry point.
 
-    A function is renamed only while it has an analysis-generated name; a
-    prototype is applied only when the function has no user type.  Missing
-    functions are created (as user functions) at executable addresses, with
-    the Thumb platform for addresses in ``thumb``.  Every change and every
-    failure is listed in the summary.  ``undo=False`` opens no undo group of
-    its own, for a caller that already holds one (:func:`undo_group`).
+    The rules are in the README ("What it changes"); ``thumb`` lists Thumb
+    addresses.  Every change and failure is listed in the summary.
+    ``undo=False`` opens no undo group, for a caller that holds one.
     """
     summary = ApplySummary()
     if not entries:

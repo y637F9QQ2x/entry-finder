@@ -133,7 +133,7 @@ def describe_info(info: BinaryInfo) -> str:
     if info.image_type != "unknown":
         parts.append(info.image_type)
     if info.clr:
-        parts.append("(.NET)")
+        parts.append("(.NET, mixed-mode)" if info.clr_native_entry is not None else "(.NET)")
     text = " ".join(parts)
     details = []
     if info.subsystem:
@@ -225,6 +225,11 @@ _BELOW_HINT = ("Not annotated. To annotate one of them, go to it and use Main Fi
                "As..., or lower the entry_finder.minConfidence setting.")
 
 
+#: The report line for a .NET image whose CLR header names native code as its entry point.
+_MIXED_MODE = ("This is a mixed-mode .NET assembly (C++/CLI): its CLR header names native code, not a managed "
+               "method, as the entry point (mixed-mode: native entry point at {where}).")
+
+
 def markdown_report(entries: Sequence[EntryPoint], *, title: str = "Main Finder", below: Sequence[EntryPoint] = (),
                     info: Optional[BinaryInfo] = None, notes: Iterable[str] = (),
                     changes: Iterable[str] = (), context: Optional[RunContext] = None) -> str:
@@ -254,7 +259,10 @@ def markdown_report(entries: Sequence[EntryPoint], *, title: str = "Main Finder"
             lines.append("")
     else:
         lines += [NOTHING_FOUND, ""]  # plain text without Markdown syntax
-        if info is not None and info.clr:
+        if info is not None and info.clr and info.clr_native_entry is not None:
+            head, tail = (_md(part) for part in _MIXED_MODE.split("{where}"))
+            lines += [head + " " + address_link(info.clr_native_entry, links) + tail, ""]  # _md drops edge spaces
+        elif info is not None and info.clr:
             token = f" (token {info.clr_entry:#010x})" if info.clr_entry is not None else ""
             lines += [_md(f"This is a .NET assembly: its real entry point is a managed method{token}, which a "
                           "managed-code tool (ILSpy, dnSpy) shows; the native entry point is only the "
@@ -293,7 +301,9 @@ def plaintext_report(entries: Sequence[EntryPoint], *, title: str = "Main Finder
                 lines.append("  other candidates: " + ", ".join(f"{a:#x}" for a in entry.alternatives))
     else:
         lines += ["", NOTHING_FOUND]
-        if info is not None and info.clr:
+        if info is not None and info.clr and info.clr_native_entry is not None:
+            lines.append(_MIXED_MODE.format(where=f"{info.clr_native_entry:#x}"))
+        elif info is not None and info.clr:
             lines.append("This is a .NET assembly: its real entry point is a managed method.")
         if context is not None and context.hints:
             lines += ["What to try:"] + [f"  - {hint}" for hint in context.hints]

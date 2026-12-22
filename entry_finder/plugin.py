@@ -19,7 +19,7 @@ from .core.models import KIND_D_MAIN, KIND_DELPHI_MAIN, KIND_RUST_MAIN, KINDS, E
 from .core.prototypes import canonical_name, prototype
 from .core.report import (MODE_ANNOTATE, MODE_REPORT, RunContext, describe_info, kind_label, markdown_report,
                           plaintext_report, summary_line)
-from .core.serialize import MAX_LINE, SearchRecord, dumps_record
+from .core.serialize import MAX_LINE, MAX_LINES, SearchRecord, dumps_record
 
 __all__ = [
     "COMMANDS",
@@ -215,6 +215,17 @@ def _record_line(text: object) -> str:
     return line if len(line) <= MAX_LINE else line[:MAX_LINE - 3] + "..."
 
 
+def _record_lines(lines: List[str], what: str) -> Tuple[str, ...]:
+    """At most MAX_LINES record lines; when there are more, the last one says how many were left out."""
+    if len(lines) <= MAX_LINES:
+        return tuple(_record_line(line) for line in lines)
+    omitted = len(lines) - (MAX_LINES - 1)
+    adapter.log("warn", f"the stored search keeps {MAX_LINES - 1} of {len(lines)} {what}; the search's own report "
+                        "lists all of them")
+    return tuple(_record_line(line) for line in lines[:MAX_LINES - 1]) + (
+        f"{omitted} further {what} omitted from the stored search",)
+
+
 def _tell(text: str, *, error: bool = False) -> None:
     adapter.log("error" if error else "info", text)
     if adapter.ui_enabled():
@@ -339,8 +350,8 @@ class FindTask(bn.BackgroundTaskThread):
         try:
             self.record = SearchRecord(entries=tuple(entries), mode=mode, threshold=threshold, root=root,
                                        binary=_record_line(describe_info(analysis.info)),
-                                       notes=tuple(_record_line(n) for n in notes[:64]),
-                                       changes=tuple(_record_line(c) for c in changes[:64]),
+                                       notes=_record_lines(notes, "notes"),
+                                       changes=_record_lines(changes, "changes"),
                                        view=_record_line(_view_name(self.bv)))
         except ParseError as exc:
             # The annotation (if any) is already committed: report it even when the search cannot be recorded.

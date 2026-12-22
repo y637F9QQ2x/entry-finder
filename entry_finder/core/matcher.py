@@ -266,6 +266,7 @@ class _Analysis:
         self.notes: List[str] = []
         self._kept: Set[str] = set()
         self._omitted: Set[str] = set()
+        self._where = "the search"  # the pattern and hop being matched, for the notes of truncating caps
 
     def check(self) -> None:
         """Raise :class:`Cancelled` when the caller's ``cancelled`` callback says so."""
@@ -492,7 +493,10 @@ class _Analysis:
             if key not in keys:
                 keys.add(key)
                 out.append(hit)
-        return out[:self.limits.max_candidates]
+        cap = self.limits.max_candidates
+        if len(out) > cap:
+            self.note(f"{self._where}: {len(out)} named candidates, only the first {cap} were followed", keep=True)
+        return out[:cap]
 
     def find_hits(self, start: _Fn, hop: Hop, depth: int) -> List[_Hit]:
         """Hits of ``hop`` in the shallowest level that has one.
@@ -820,6 +824,9 @@ class _Analysis:
                 keys.add(key)
                 picks.append(replace(pick, uncertain=uncertain))
                 if len(picks) >= self.limits.max_candidates:
+                    if count + 1 < len(window):
+                        self.note(f"{self._where}: at least {len(picks)} candidates in {fn.ref.label()}, only the "
+                                  f"first {self.limits.max_candidates} were compared", keep=True)
                     break
             if not picks:
                 continue
@@ -876,7 +883,9 @@ class _Analysis:
         states = [_State(root, bonus, (f"start: {_describe_root(pattern, root_ref, parent)}",))]
         results: List[EntryPoint] = []
         last = len(pattern.hops) - 1
+        branches = self.limits.max_branches
         for index, hop in enumerate(pattern.hops):
+            self._where = f"{pattern.id} (step {index + 1} of {last + 1})"
             following: List[_State] = []
             for state in states:
                 depth = min(MAX_SEARCH_DEPTH, hop.depth + state.extra_depth)
@@ -885,7 +894,10 @@ class _Analysis:
                     if hop.optional:
                         following.append(replace(state, extra_depth=state.extra_depth + hop.depth))
                     continue
-                for hit in hits[:self.limits.max_branches]:
+                if len(hits) > branches:
+                    self.note(f"{self._where}: {len(hits)} matches, only the first {branches} were followed",
+                              keep=True)
+                for hit in hits[:branches]:
                     line = _evidence_line(hop, hit)
                     if index == last:
                         entry = self._entry(pattern, hit, state, line, scale, parent)
@@ -897,7 +909,10 @@ class _Analysis:
                         continue
                     gained = min(state.bonus + PATH_BONUS, bonus + MAX_PATH_BONUS) if hit.by_name else state.bonus
                     following.append(_State(following_fn, gained, state.evidence + (line,)))
-            states = following[:self.limits.max_branches]
+            if len(following) > branches:
+                self.note(f"{self._where}: {len(following)} partial matches, only the first {branches} were "
+                          "followed", keep=True)
+            states = following[:branches]
             if not states:
                 break
         return results

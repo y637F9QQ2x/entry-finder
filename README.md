@@ -84,8 +84,10 @@ the runner-up is far behind) and the others are listed as alternatives. Results 
 
 The binary's header (PE, ELF or Mach-O, read lazily from the file behind the view) restricts which
 recognizers apply: for example the DLL rules only run for DLLs and the glibc rules only for ELF files. PE
-imports and delay-load imports decide whether a native-subsystem image is a driver; .NET assemblies are
-detected and the report explains that their real entry point is a managed method.
+imports and delay-load imports decide whether a native-subsystem image is a driver (like the Windows loader,
+the import table ends at the first descriptor without a DLL name, and descriptors after it are noted and not
+counted); .NET assemblies are detected and the report explains that their real entry point is a managed
+method, or, for a mixed-mode (C++/CLI) image whose CLR header names native code, gives that native entry point.
 
 How the start-up code is read: calls come from Binary Ninja's MLIL, in execution (block) order. Argument
 values are recovered from constants, Binary Ninja's data flow, copies of parameters and saved registers, a
@@ -220,6 +222,13 @@ JSON.
 - The Go text base comes from `moduledata`; without it (a damaged or unusual layout) the textStart word is
   used, which is 0 in the files of Go 1.26 and in Windows executables, and then the text section, which is
   wrong for externally linked binaries; such results fail the address checks and are dropped.
+- The search is bounded: at most 128 functions are read per search, 4096 calls per function (200,000 MLIL
+  instructions), 32 arguments per call and, where MLIL is unavailable, 4 targets per call site; each step of a recognizer
+  follows at most 32 candidates and 8 partial matches. When a cap drops work, the report's notes say so (and
+  the log has a warning for the call-reader caps). The stored record behind **Show Last Results** and the JSON
+  export keeps at most 64 notes and 64 changes; when there are more, its last line says how many were left out.
+- For a mixed-mode .NET image the native entry point named by the CLR header is only reported; the
+  recognizers still start at the PE entry point.
 - Values Binary Ninja's MLIL does not express (computed function pointers, values stored in memory and read
   back) are unknown to the matcher.
 - The recognizers follow the runtime sources listed in `entry_finder/core/crt_patterns.py`. The tests check

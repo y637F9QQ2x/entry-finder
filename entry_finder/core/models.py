@@ -35,9 +35,11 @@ __all__ = [
     "BinaryInfo",
     "Call",
     "EntryPoint",
+    "CappedNotes",
     "Limits",
     "Ref",
     "calls_to_tuples",
+    "cap_note",
     "check_address",
     "check_text",
     "kind_slot",
@@ -334,7 +336,9 @@ class BinaryInfo:
     Addresses are the header's own (not rebased); see :meth:`shifted`.
     ``main`` is set only when the header itself names main (Mach-O ``LC_MAIN``).
     ``clr`` marks a .NET image (a PE with a CLR header); ``clr_entry`` is its
-    managed entry-point token (``0x06xxxxxx``) when it has one.
+    managed entry-point token (``0x06xxxxxx``) when it has one, and
+    ``clr_native_entry`` the address of the native code the CLR header names
+    instead (``COMIMAGE_FLAGS_NATIVE_ENTRYPOINT``, mixed-mode C++/CLI images).
     """
 
     format: str = "unknown"
@@ -351,6 +355,7 @@ class BinaryInfo:
     notes: Tuple[str, ...] = ()
     clr: bool = False
     clr_entry: Optional[int] = None
+    clr_native_entry: Optional[int] = None
 
     def __post_init__(self) -> None:
         if self.format not in FORMATS:
@@ -372,6 +377,7 @@ class BinaryInfo:
         _check_bool(self.clr, "BinaryInfo.clr")
         if self.clr_entry is not None and (not _is_int(self.clr_entry) or not 0 <= self.clr_entry <= 0xFFFFFFFF):
             raise ModelError("BinaryInfo.clr_entry must be None or a 32-bit token")
+        _check_optional_address(self.clr_native_entry, "BinaryInfo.clr_native_entry")
 
     def shifted(self, delta: int) -> "BinaryInfo":
         """The same information with every address moved by ``delta`` (for a rebased view)."""
@@ -384,10 +390,41 @@ class BinaryInfo:
             return None if address is None else (address + delta) & MAX_ADDRESS
 
         return replace(self, image_base=(self.image_base + delta) & MAX_ADDRESS, entry=move(self.entry),
-                       main=move(self.main))
+                       main=move(self.main), clr_native_entry=move(self.clr_native_entry))
 
 
 # --------------------------------------------------------------------------- limits
+
+
+def cap_note(where: str, count: int, what: str, cap: int, verb: str = "read") -> str:
+    """The note for a cap that dropped work: at least ``count`` ``what`` at ``where``, only ``cap`` used."""
+    return f"{where}: at least {count} {what}; only the first {cap} were {verb}"
+
+
+class CappedNotes:
+    """Notes without repeats; past ``limit`` further notes are counted, and :meth:`lines` says how many."""
+
+    def __init__(self, limit: int, label: str = "") -> None:
+        self.limit = limit
+        self.label = label
+        self.items: List[str] = []
+        self.omitted: set = set()
+
+    def add(self, text: str) -> bool:
+        """Add ``text``; False when it was already added (kept or counted)."""
+        if text in self.items or text in self.omitted:
+            return False
+        if len(self.items) < self.limit:
+            self.items.append(text)
+        else:
+            self.omitted.add(text)
+        return True
+
+    def lines(self) -> Tuple[str, ...]:
+        if not self.omitted:
+            return tuple(self.items)
+        return tuple(self.items) + (f"{len(self.omitted)} further note(s){self.label} omitted",)
+
 
 
 @dataclass(frozen=True)

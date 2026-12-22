@@ -234,6 +234,14 @@ def _rva_to_offset(rva: int, sections: List[Tuple[int, int, int, int]], layout: 
     raise ParseError(f"RVA {rva:#x} is not inside any section")
 
 
+def _note_ignored_descriptors(reader: ByteReader, following: int, size: int, index: int, what: str,
+                              notes: _Notes) -> None:
+    """Note that non-empty descriptors follow a nameless one, which ends the table, so they are not counted."""
+    if reader.contains(following, size) and reader.read(following, size) != bytes(size):
+        notes.add(f"{what} descriptor {index} has no DLL name, which ends the table; "
+                  "the descriptors after it are ignored")
+
+
 def _pe_imports(reader: ByteReader, layout: str, rva: int, sections: List[Tuple[int, int, int, int]],
                 notes: _Notes) -> Tuple[str, ...]:
     names: List[str] = []
@@ -251,8 +259,9 @@ def _pe_imports(reader: ByteReader, layout: str, rva: int, sections: List[Tuple[
             if raw == bytes(20):
                 break
             name_rva = reader.u32(descriptor + 12)
-            if name_rva == 0:
-                continue
+            if name_rva == 0:  # the loader stops its walk here: later descriptors are never loaded
+                _note_ignored_descriptors(reader, descriptor + 20, 20, index, "import", notes)
+                break
             try:
                 text = reader.cstring(_rva_to_offset(name_rva, sections, layout), MAX_LIBRARY_NAME)
             except ParseError as exc:
@@ -294,10 +303,11 @@ def _pe_delay_imports(reader: ByteReader, layout: str, rva: int, sections: List[
             if reader.read(descriptor, 32) == bytes(32):
                 break
             attributes, name_rva = reader.u32(descriptor), reader.u32(descriptor + 4)
-            if not attributes & 1:  # Visual C++ 6 descriptors hold virtual addresses
+            if name_rva and not attributes & 1:  # Visual C++ 6 descriptors hold virtual addresses
                 name_rva = (name_rva - image_base) & 0xFFFFFFFF
-            if name_rva == 0:
-                continue
+            if name_rva == 0:  # no DLL name: the conventional end of the table
+                _note_ignored_descriptors(reader, descriptor + 32, 32, index, "delay-load import", notes)
+                break
             try:
                 text = reader.cstring(_rva_to_offset(name_rva, sections, layout), MAX_LIBRARY_NAME)
             except ParseError as exc:
@@ -319,19 +329,26 @@ def _pe_delay_imports(reader: ByteReader, layout: str, rva: int, sections: List[
 
 
 def _pe_clr(reader: ByteReader, layout: str, rva: int, sections: List[Tuple[int, int, int, int]],
-            notes: _Notes) -> Tuple[bool, Optional[int]]:
-    """(is a .NET image, managed entry-point token) from the CLR header (``IMAGE_COR20_HEADER``)."""
+            notes: _Notes) -> Tuple[bool, Optional[int], Optional[int]]:
+    """(is a .NET image, managed entry-point token, native entry-point RVA) from the CLR header.
+
+    The header (``IMAGE_COR20_HEADER``) holds either a managed entry-point
+    token or, with ``COMIMAGE_FLAGS_NATIVE_ENTRYPOINT`` (mixed-mode C++/CLI
+    images), the RVA of native code.
+    """
     if rva == 0:
-        return False, None
+        return False, None, None
     try:
         header = _rva_to_offset(rva, sections, layout)
         flags, token = reader.u32(header + 16), reader.u32(header + 20)
     except ParseError as exc:
         notes.add(f"CLR header unreadable: {exc}")
-        return True, None
-    if flags & _COMIMAGE_FLAGS_NATIVE_ENTRYPOINT or token == 0:
-        return True, None
-    return True, token
+        return True, None, None
+    if flags & _COMIMAGE_FLAGS_NATIVE_ENTRYPOINT:
+        return True, None, token or None
+    if token == 0:
+        return True, None, None
+    return True, token, None
 
 
 def _directory(reader: ByteReader, directories: int, count: int, optional: int, optional_size: int,
@@ -378,7 +395,7 @@ def _parse_pe(reader: ByteReader, layout: str) -> BinaryInfo:
                   "are used")
     libraries = merged[:MAX_LIBRARIES]
     clr_rva = _directory(reader, directories, rva_count, optional, optional_size, _DIRECTORY_CLR)
-    clr, clr_entry = _pe_clr(reader, layout, clr_rva, sections, notes)
+    clr, clr_entry, clr_native_rva = _pe_clr(reader, layout, clr_rva, sections, notes)
     if machine in _PE_ARM_MACHINES:
         entry_rva &= ~1  # the Thumb bit
     subsystem = PE_SUBSYSTEMS.get(subsystem_value, f"subsystem-{subsystem_value}")
@@ -394,7 +411,8 @@ def _parse_pe(reader: ByteReader, layout: str) -> BinaryInfo:
         format="pe", bits=bits, machine=PE_MACHINES.get(machine, f"pe-{machine:#06x}"), endian="little",
         image_type=image_type, subsystem=subsystem, image_base=image_base & MAX_ADDRESS,
         entry=(image_base + entry_rva) & MAX_ADDRESS if entry_rva else None,
-        libraries=libraries, notes=notes.tuple(), clr=clr, clr_entry=clr_entry)
+        libraries=libraries, notes=notes.tuple(), clr=clr, clr_entry=clr_entry,
+        clr_native_entry=(image_base + clr_native_rva) & MAX_ADDRESS if clr_native_rva else None)
 
 
 # --------------------------------------------------------------------------- ELF
