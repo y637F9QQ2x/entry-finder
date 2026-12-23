@@ -7,6 +7,7 @@ import pytest
 from entry_finder.core import binfmt
 from entry_finder.core.errors import ModelError
 from entry_finder.core.models import BinaryInfo
+from entry_finder.core.reader import ByteReader
 from entry_finder.core.report import describe_info, markdown_report, plaintext_report
 from headers import PE_RDATA_RAW, build_pe
 from test_core_binfmt_more import pe_with
@@ -71,6 +72,24 @@ def test_clr_native_entry_outside_every_section_is_noted_and_dropped():
     assert binfmt._in_mapped_section(0x1FFF, sections, 0x1000) and not binfmt._in_mapped_section(0x2000, sections, 0x1000)
     assert not binfmt._in_mapped_section(0x1234, sections, 0x1001)  # not a power of two: the sizes as written
     assert not binfmt._in_mapped_section(0x1234, sections, 0)
+
+
+def test_clr_native_entry_is_kept_when_the_section_table_was_not_read_in_full():
+    reader = ByteReader(pe_with(clr=(0x10, 0x1010)))  # native code in .text; the CLR header is in .rdata
+    rdata_only = [(0x2000, 0x200, 0x600, 0x200)]  # only the section holding the CLR header was read
+    notes = binfmt._Notes()
+    assert binfmt._pe_clr(reader, "file", 0x2100, rdata_only, notes, 0x1000, sections_complete=False) == (
+        True, None, 0x1010)
+    assert not any("CLR native" in n for n in notes.tuple())
+    complete = binfmt._Notes()  # a table read in full still drops an RVA outside every section
+    assert binfmt._pe_clr(reader, "file", 0x2100, rdata_only, complete, 0x1000) == (True, None, None)
+    assert "CLR native entry RVA 0x1010 is not inside any section" in complete.tuple()
+    capped = bytearray(pe_with(clr=(0x10, 0x9000)))
+    struct.pack_into("<H", capped, 0x80 + 4 + 2, binfmt.MAX_PE_SECTIONS + 1)  # NumberOfSections past the cap
+    info = binfmt.parse_header(bytes(capped))
+    assert info.clr_native_entry == 0x140009000
+    assert not any("CLR native" in n for n in info.notes)
+    assert any("only the first" in n or "truncated" in n for n in info.notes)
 
 
 def test_clr_native_entry_is_validated():

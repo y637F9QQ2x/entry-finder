@@ -340,13 +340,16 @@ def _in_mapped_section(rva: int, sections: List[Tuple[int, int, int, int]], alig
 
 
 def _pe_clr(reader: ByteReader, layout: str, rva: int, sections: List[Tuple[int, int, int, int]],
-            notes: _Notes, section_alignment: int = 1) -> Tuple[bool, Optional[int], Optional[int]]:
+            notes: _Notes, section_alignment: int = 1,
+            sections_complete: bool = True) -> Tuple[bool, Optional[int], Optional[int]]:
     """(is a .NET image, managed entry-point token, native entry-point RVA) from the CLR header.
 
     The header (``IMAGE_COR20_HEADER``) holds either a managed entry-point
     token or, with ``COMIMAGE_FLAGS_NATIVE_ENTRYPOINT`` (mixed-mode C++/CLI
     images), the RVA of native code; a native RVA outside every section is
-    noted and dropped.
+    noted and dropped. When the section table was not read in full
+    (truncated or capped), the RVA may lie in a section that was not read,
+    so it is kept unchecked.
     """
     if rva == 0:
         return False, None, None
@@ -357,7 +360,7 @@ def _pe_clr(reader: ByteReader, layout: str, rva: int, sections: List[Tuple[int,
         notes.add(f"CLR header unreadable: {exc}")
         return True, None, None
     if flags & _COMIMAGE_FLAGS_NATIVE_ENTRYPOINT:
-        if token and sections and not _in_mapped_section(token, sections, section_alignment):
+        if token and sections and sections_complete and not _in_mapped_section(token, sections, section_alignment):
             notes.add(f"CLR native entry RVA {token:#x} is not inside any section")
             return True, None, None
         return True, None, token or None
@@ -410,7 +413,8 @@ def _parse_pe(reader: ByteReader, layout: str) -> BinaryInfo:
                   "are used")
     libraries = merged[:MAX_LIBRARIES]
     clr_rva = _directory(reader, directories, rva_count, optional, optional_size, _DIRECTORY_CLR)
-    clr, clr_entry, clr_native_rva = _pe_clr(reader, layout, clr_rva, sections, notes, reader.u32(optional + 32))
+    clr, clr_entry, clr_native_rva = _pe_clr(reader, layout, clr_rva, sections, notes, reader.u32(optional + 32),
+                                             sections_complete=len(sections) == section_count)
     if machine in _PE_ARM_MACHINES:
         entry_rva &= ~1  # the Thumb bit
     subsystem = PE_SUBSYSTEMS.get(subsystem_value, f"subsystem-{subsystem_value}")
