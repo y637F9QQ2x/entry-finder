@@ -402,13 +402,22 @@ def cap_note(where: str, count: int, what: str, cap: int, verb: str = "read") ->
 
 
 class CappedNotes:
-    """Notes without repeats; past ``limit`` further notes are counted, and :meth:`lines` says how many."""
+    """Notes without repeats; past ``limit`` further notes are counted, and :meth:`lines` says how many.
+
+    The texts of counted notes are remembered (to count each once) only up
+    to ``MAX_OMITTED_TEXTS``; further ones are not counted, and the count
+    then reads "at least N", so memory stays bounded on hostile input.
+    """
+
+    MAX_OMITTED_TEXTS = 4096
 
     def __init__(self, limit: int, label: str = "") -> None:
         self.limit = limit
         self.label = label
         self.items: List[str] = []
         self.omitted: set = set()
+        self.saturated = False  # counted notes past MAX_OMITTED_TEXTS were not counted
+        self.warned_counted = False  # :meth:`warning` said that further notes are only counted
 
     def add(self, text: str) -> bool:
         """Add ``text``; False when it was already added (kept or counted)."""
@@ -416,14 +425,29 @@ class CappedNotes:
             return False
         if len(self.items) < self.limit:
             self.items.append(text)
-        else:
+        elif len(self.omitted) < self.MAX_OMITTED_TEXTS:
             self.omitted.add(text)
+        else:
+            self.saturated = True
         return True
+
+    def warning(self, text: str) -> Optional[str]:
+        """Add ``text``; the line to log at warn level: ``text`` when it is kept, once a line saying that
+        further notes are only counted, else None (a repeat, or a note counted after that line)."""
+        if not self.add(text):
+            return None
+        if text in self.items:
+            return text
+        if self.warned_counted:
+            return None
+        self.warned_counted = True
+        return f"further notes{self.label} are counted, not logged"
 
     def lines(self) -> Tuple[str, ...]:
         if not self.omitted:
             return tuple(self.items)
-        return tuple(self.items) + (f"{len(self.omitted)} further note(s){self.label} omitted",)
+        prefix = "at least " if self.saturated else ""
+        return tuple(self.items) + (f"{prefix}{len(self.omitted)} further note(s){self.label} omitted",)
 
 
 

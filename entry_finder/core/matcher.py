@@ -310,8 +310,9 @@ class _Analysis:
                 if notes[index] not in self._kept:
                     del notes[index]
                     break
-        omitted = len(self._omitted) + len(self.notes) - len(notes)
-        return tuple(notes[:MAX_NOTES - 1]) + (f"{omitted} further note(s) omitted",)
+        shown = notes[:MAX_NOTES - 1]
+        omitted = len(self._omitted) + len(self.notes) - len(shown)  # every note left out, a kept one included
+        return tuple(shown) + (f"{omitted} further note(s) omitted",)
 
     def prime(self, key: Tuple[Any, ...], calls: Tuple[Call, ...]) -> None:
         self._calls[key] = calls
@@ -821,13 +822,12 @@ class _Analysis:
                 key = _key(pick.value)
                 if key in keys:
                     continue
+                if len(picks) >= self.limits.max_candidates:  # a further distinct candidate: the cap drops it
+                    self.note(f"{self._where}: at least {len(picks)} candidates in {fn.ref.label()}, only the "
+                              f"first {self.limits.max_candidates} were compared", keep=True)
+                    break
                 keys.add(key)
                 picks.append(replace(pick, uncertain=uncertain))
-                if len(picks) >= self.limits.max_candidates:
-                    if count + 1 < len(window):
-                        self.note(f"{self._where}: at least {len(picks)} candidates in {fn.ref.label()}, only the "
-                                  f"first {self.limits.max_candidates} were compared", keep=True)
-                    break
             if not picks:
                 continue
             certain = [p for p in picks if not p.uncertain]

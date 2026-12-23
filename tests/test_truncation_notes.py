@@ -14,7 +14,7 @@ from chains import code, fn, imp
 from entry_finder import bn_adapter as adapter
 from entry_finder import plugin
 from entry_finder.core.crt_patterns import Hop, Pattern
-from entry_finder.core.matcher import analyze
+from entry_finder.core.matcher import MAX_NOTES, analyze
 from entry_finder.core.models import KIND_MAIN, CappedNotes, Limits, cap_note
 from entry_finder.core.serialize import MAX_LINES
 
@@ -71,6 +71,27 @@ def test_structural_candidates_past_the_cap_are_noted():
                n.endswith("only the first 2 were compared") for n in report.notes)
     exact = analyze(calls[:3], [_pattern(hop)], limits=Limits(max_candidates=2))
     assert not any("only the first" in n for n in exact.notes)  # nothing after the cap: nothing was dropped
+
+
+def test_structural_cap_note_needs_a_further_distinct_candidate():
+    hop = Hop(("main",), after=("anchor",))
+    repeats = [(imp("anchor"), [])] + [(fn(addr), []) for addr in (1, 2, 2, 1, 2)]
+    report = analyze(repeats, [_pattern(hop)], limits=Limits(max_candidates=2))
+    assert report.best.addr == 1
+    assert not any("only the first" in n for n in report.notes)  # only repeats after the cap: nothing dropped
+    more = analyze(repeats + [(fn(3), [])], [_pattern(hop)], limits=Limits(max_candidates=2))
+    assert any(n.startswith("t (step 1 of 1): at least 2 candidates in ") for n in more.notes)
+
+
+def test_all_kept_notes_are_counted():
+    calls = [(imp("start"), [code(0x10)]), (imp("start"), [code(0x20)])]
+    patterns = [Pattern(id=f"p{index:02d}", kind=KIND_MAIN, hops=(Hop(("start",), arg=0),), base=0.8)
+                for index in range(MAX_NOTES + 8)]
+    report = analyze(calls, patterns, resolve=lambda ref: None, limits=Limits(max_branches=1))
+    cap_notes = [n for n in report.notes if "only the first 1 were followed" in n]
+    assert len(report.notes) == MAX_NOTES and report.notes[-1].endswith("further note(s) omitted")
+    omitted = int(report.notes[-1].split()[0])
+    assert len(cap_notes) + omitted == MAX_NOTES + 8  # every kept cap note is shown or counted
 
 
 def test_cap_notes_survive_a_full_note_list():
@@ -177,6 +198,27 @@ def test_capped_notes_and_cap_note():
     assert notes.add("a") and notes.add("b") and notes.add("c") and not notes.add("c") and not notes.add("a")
     assert notes.items == ["a", "b"] and notes.lines() == ("a", "b", "1 further note(s) omitted")
     assert CappedNotes(2).lines() == ()
+
+
+def test_capped_notes_log_kept_cuts_and_bound_the_counted_ones(monkeypatch):
+    notes = CappedNotes(1, " of x")
+    assert notes.warning("a") == "a" and notes.warning("a") is None
+    assert notes.warning("b") == "further notes of x are counted, not logged"
+    assert notes.warning("c") is None and notes.lines() == ("a", "2 further note(s) of x omitted")
+    monkeypatch.setattr(CappedNotes, "MAX_OMITTED_TEXTS", 2)
+    small = CappedNotes(1)
+    for text in ("a", "b", "c", "d", "e"):
+        small.add(text)
+    assert len(small.omitted) == 2 and small.lines()[-1] == "at least 2 further note(s) omitted"
+
+
+def test_extractor_warns_once_for_cuts_it_only_counts():
+    extractor = adapter.CallExtractor(views.elf_glibc_view())
+    for index in range(16 + 5):
+        extractor._capped([1, 2], 1, 0x401000 + index, "targets")
+    warns = [entry[1] for entry in bn.LOG if entry[0] == "warn"]
+    assert len(warns) == 16 + 1 and warns[-1] == "further notes of the call reader are counted, not logged"
+    assert extractor.cap_notes.lines()[-1] == "5 further note(s) of the call reader omitted"
 
 
 # --------------------------------------------------------------------------- stored record

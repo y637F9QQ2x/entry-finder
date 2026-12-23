@@ -61,6 +61,18 @@ def test_mixed_mode_clr_image_keeps_its_native_entry_point():
     assert binfmt.parse_header(build_pe()).clr_native_entry is None
 
 
+def test_clr_native_entry_outside_every_section_is_noted_and_dropped():
+    info = binfmt.parse_header(pe_with(clr=(0x10, 0x9000)))
+    assert info.clr and info.clr_entry is None and info.clr_native_entry is None
+    assert "CLR native entry RVA 0x9000 is not inside any section" in info.notes
+    inside = binfmt.parse_header(pe_with(clr=(0x10, 0x1234)))  # .text as mapped: 0x1000 to 0x2000
+    assert inside.clr_native_entry == 0x140001234 and not any("CLR native" in n for n in inside.notes)
+    sections = [(0x1000, 0x200, 0x400, 0x200)]
+    assert binfmt._in_mapped_section(0x1FFF, sections, 0x1000) and not binfmt._in_mapped_section(0x2000, sections, 0x1000)
+    assert not binfmt._in_mapped_section(0x1234, sections, 0x1001)  # not a power of two: the sizes as written
+    assert not binfmt._in_mapped_section(0x1234, sections, 0)
+
+
 def test_clr_native_entry_is_validated():
     assert BinaryInfo(format="pe", clr=True, clr_native_entry=0x401000).clr_native_entry == 0x401000
     for bad in (-1, "0x10", True, 1 << 64):

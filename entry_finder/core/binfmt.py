@@ -328,13 +328,25 @@ def _pe_delay_imports(reader: ByteReader, layout: str, rva: int, sections: List[
     return tuple(names)
 
 
+def _in_mapped_section(rva: int, sections: List[Tuple[int, int, int, int]], alignment: int) -> bool:
+    """Does ``rva`` lie in a section as mapped (its size rounded up to ``SectionAlignment``)?"""
+    if not alignment or alignment & (alignment - 1):
+        alignment = 1  # not a power of two: use the sizes as written
+    for virtual_address, virtual_size, _raw_offset, raw_size in sections:
+        span = -(-max(virtual_size, raw_size) // alignment) * alignment
+        if virtual_address <= rva < virtual_address + span:
+            return True
+    return False
+
+
 def _pe_clr(reader: ByteReader, layout: str, rva: int, sections: List[Tuple[int, int, int, int]],
-            notes: _Notes) -> Tuple[bool, Optional[int], Optional[int]]:
+            notes: _Notes, section_alignment: int = 1) -> Tuple[bool, Optional[int], Optional[int]]:
     """(is a .NET image, managed entry-point token, native entry-point RVA) from the CLR header.
 
     The header (``IMAGE_COR20_HEADER``) holds either a managed entry-point
     token or, with ``COMIMAGE_FLAGS_NATIVE_ENTRYPOINT`` (mixed-mode C++/CLI
-    images), the RVA of native code.
+    images), the RVA of native code; a native RVA outside every section is
+    noted and dropped.
     """
     if rva == 0:
         return False, None, None
@@ -345,6 +357,9 @@ def _pe_clr(reader: ByteReader, layout: str, rva: int, sections: List[Tuple[int,
         notes.add(f"CLR header unreadable: {exc}")
         return True, None, None
     if flags & _COMIMAGE_FLAGS_NATIVE_ENTRYPOINT:
+        if token and sections and not _in_mapped_section(token, sections, section_alignment):
+            notes.add(f"CLR native entry RVA {token:#x} is not inside any section")
+            return True, None, None
         return True, None, token or None
     if token == 0:
         return True, None, None
@@ -395,7 +410,7 @@ def _parse_pe(reader: ByteReader, layout: str) -> BinaryInfo:
                   "are used")
     libraries = merged[:MAX_LIBRARIES]
     clr_rva = _directory(reader, directories, rva_count, optional, optional_size, _DIRECTORY_CLR)
-    clr, clr_entry, clr_native_rva = _pe_clr(reader, layout, clr_rva, sections, notes)
+    clr, clr_entry, clr_native_rva = _pe_clr(reader, layout, clr_rva, sections, notes, reader.u32(optional + 32))
     if machine in _PE_ARM_MACHINES:
         entry_rva &= ~1  # the Thumb bit
     subsystem = PE_SUBSYSTEMS.get(subsystem_value, f"subsystem-{subsystem_value}")

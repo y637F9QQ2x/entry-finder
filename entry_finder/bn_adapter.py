@@ -653,8 +653,8 @@ class CallExtractor:
     def _capped(self, items: List[Any], cap: int, where: Any, what: str) -> List[Any]:
         """The first ``cap`` items; a cut is noted and logged as a warning."""
         if len(items) > cap:
-            text = cap_note(_where(where), len(items), what, cap)
-            if self.note(text):
+            text = self.cap_notes.warning(cap_note(_where(where), len(items), what, cap))
+            if text:
                 log("warn", text)
         return items[:cap]
 
