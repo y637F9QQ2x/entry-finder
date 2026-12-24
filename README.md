@@ -1,6 +1,6 @@
 # Main Finder
 
-Main Finder follows the C runtime's start-up code in Binary Ninja from a binary's entry point to the
+In Binary Ninja, Main Finder follows the C runtime's start-up code from a binary's entry point to the
 program's own entry point: `main`, `wmain`, `WinMain`, `wWinMain`, `DllMain`, `DriverEntry`, Go's
 `main.main`, a Rust program's `main`, D's `_Dmain`, Nim's main module, a Delphi program block or a UEFI
 image's entry point. It can rename what it found, set the documented prototype, add a comment with the
