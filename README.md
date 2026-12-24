@@ -94,9 +94,10 @@ values are recovered from constants, Binary Ninja's data flow, copies of paramet
 call's return value, loads from GOT, literal-pool and IAT slots, and stack addresses. Jump thunks (MSVC
 incremental linking, `j_` stubs) are followed and noted in the evidence; import thunks (`jmp [__imp_x]`)
 keep their address, so a `main` that only jumps to an imported function is still found; a function that
-already has an entry name such as `main` or `WinMain` is not followed into the function it forwards to. ARM Thumb and MIPS
-mode bits are removed from code pointers, and a missing function is created with the Thumb platform where
-needed. On 32-bit x86 the words of a data table passed to a call are read too (C++Builder's `MODULE_DATA`).
+already has an entry name such as `main` or `WinMain` is not followed into the function it forwards to. ARM
+Thumb and MIPS mode bits are removed from code pointers, and a missing function is created with the Thumb
+platform where needed. On 32-bit x86 the words of a data table passed to a call are read too (C++Builder's
+`MODULE_DATA`).
 
 ## Usage
 
@@ -237,8 +238,9 @@ JSON.
   - Go with cgo (a generated pclntab and `moduledata` whose text base differs from the text section), and
     Mach-O `LC_MAIN` headers.
 
-  The addresses, names and data in these views are invented for the tests. During development the recognizers were also checked against Binary Ninja 6.0's
-  analyses of programs built with these toolchains; those analyses are not part of the repository.
+  The addresses, names and data in these views are invented for the tests. During development the recognizers
+  were also checked against Binary Ninja 6.0's analyses of programs built with these toolchains; those analyses
+  are not part of the repository.
 
   Not checked against real binaries: Mach-O with `LC_UNIXTHREAD` (crt1, macOS before 10.8), Delphi and
   C++Builder, D and Nim, the KMDF and UMDF stubs, and UEFI images; their rules follow the runtime sources and
