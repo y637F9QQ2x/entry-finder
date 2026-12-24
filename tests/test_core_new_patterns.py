@@ -340,7 +340,7 @@ def test_stripped_rust_debug_main():
 
 
 def test_the_stripped_rust_rules_need_rust_evidence():
-    # the reviewer's probe: a stripped C main whose only call is return run(handler, &config)
+    # a stripped C main whose only call is return run(handler, &config)
     probe = rust_root([(fn(0x42D3F0), [code(0x408A30), Ref(addr=0x44B6A8)])])
     report = analyze(probe[0], resolve=probe[1], info=chains.ELF_EXE)
     assert [e.kind for e in report.entries] == [KIND_MAIN]
