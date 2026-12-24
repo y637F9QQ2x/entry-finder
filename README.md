@@ -1,23 +1,22 @@
 # Main Finder
 
-A Binary Ninja helper that follows the C runtime's start-up code from a binary's entry point to the
+Main Finder follows the C runtime's start-up code in Binary Ninja from a binary's entry point to the
 program's own entry point: `main`, `wmain`, `WinMain`, `wWinMain`, `DllMain`, `DriverEntry`, Go's
-`main.main`, a Rust program's `main`, D's `_Dmain`, Nim's main module, a Delphi program block or a UEFI image's
-entry point. It can
-rename what it found, set the documented prototype, add a comment with the evidence and a tag, and take you
-there.
+`main.main`, a Rust program's `main`, D's `_Dmain`, Nim's main module, a Delphi program block or a UEFI
+image's entry point. It can rename what it found, set the documented prototype, add a comment with the
+evidence and a tag, and take you there.
 
-Binary Ninja's entry point is usually the runtime's start code (`_start`, `mainCRTStartup`,
-`_DllMainCRTStartup`, `GsDriverEntry`, ...). In a stripped binary the function you want is often several
+Binary Ninja's entry point is usually the runtime's start code, for example `_start`, `mainCRTStartup`,
+`_DllMainCRTStartup` or `GsDriverEntry`. In a stripped binary the function you want is often several
 calls away and may only have a `sub_` name. Binary Ninja can detect `main` itself and open a binary there
 (see Prior art); Main Finder recognizes the call chain each runtime uses and points at the function at its
 end.
 
 ## Installation
 
-- **Extension Manager:** `Plugins > Manage Extensions`, search for `Main Finder` and install it (once it is
-  listed there).
-- **Manually:** clone this repository into the Binary Ninja user plugin folder (`Plugins > Open Plugin
+- From the Extension Manager: `Plugins > Manage Extensions`, search for `Main Finder` and install it (once it
+  is listed there).
+- By hand: clone this repository into the Binary Ninja user plugin folder (`Plugins > Open Plugin
   Folder...`) and restart Binary Ninja:
 
   ```
@@ -29,11 +28,10 @@ standard library.
 
 ## Quick start
 
-1. Open a binary and let the initial analysis finish (a search started earlier waits for it).
-2. Run **Plugins > Main Finder > Find main/WinMain/DllMain (Report Only)** to see what would be found, or
-   **Find main/WinMain/DllMain and Annotate** to also rename, type, comment and tag it.
-3. Click an address in the report to go there. Annotated functions are also listed under the
-   **Main Finder** tag in the Tags view.
+1. Open a binary and let the initial analysis finish.
+2. Run `Plugins > Main Finder > Find main/WinMain/DllMain (Report Only)` to see what would be found, or
+   `Find main/WinMain/DllMain and Annotate` to also rename, type, comment and tag it.
+3. Click an address in the report to go there.
 
 ## What it recognizes
 
@@ -48,7 +46,7 @@ standard library.
 | Stripped static ELF (unnamed libc) | the code pointer passed by the start code as argument 0 (2 for bionic, 4 for FreeBSD) of an unnamed function; 0.75 when that call does not return and `argc`/`argv` come from the initial stack, otherwise 0.45. Also: an unnamed call whose result goes to a function that does not return (0.60) | 0.45-0.75 |
 | Mach-O with `LC_MAIN` | the load command names `main` directly | 0.90 |
 | Mach-O with `LC_UNIXTHREAD` (macOS before 10.8, static) | the thread state's program counter is the entry; `main` is the call whose result goes to `exit` | 0.80 |
-| MSVC 2015+ (UCRT, `/MD`): `main`, `wmain`, `WinMain`, `wWinMain` | the call after `_get_initial_narrow_environment` / `__p___argv` / `__p___argc` (or the wide and WinMain command-line equivalents) and before `exit`; candidates with arguments, and for `WinMain` with `hInstance` = the image base and `hPrevInstance` = `NULL`, win | 0.75-0.85 stripped, 0.97+ with CRT names |
+| MSVC 2015+ (UCRT, `/MD`): `main`, `wmain`, `WinMain`, `wWinMain` | the call after `_get_initial_narrow_environment` / `__p___argv` / `__p___argc` (or the wide and WinMain command-line equivalents) and before `exit`; candidates with arguments are preferred, and for `WinMain` those with `hInstance` = the image base and `hPrevInstance` = `NULL` | 0.75-0.85 stripped, 0.97+ with CRT names |
 | MSVC `/MT` (static CRT): `main`, `WinMain` | after `__security_init_cookie` (recognized by the imports of its entropy code), the call in `__scrt_common_main_seh` whose result is passed to `exit`, which reaches `ExitProcess`; console subsystem: `main`, GUI: `WinMain` | 0.75 stripped |
 | MSVC 2005-2013 (msvcrXX.dll), and programs built against Windows' own msvcrt.dll | the last call between `_initterm` and `exit` in `__tmainCRTStartup` that takes no constant argument; `WinMain` when `GetStartupInfoA/W` is called; `wmain` by name only | 0.50-0.60 stripped |
 | MinGW-w64 (UCRT and msvcrt.dll): `main`, `wmain` | the last call before `exit` after `__main` / `SetUnhandledExceptionFilter` / `_fpreset` / the argv copy in `__tmainCRTStartup` that takes no constant argument (the TLS callback `__dyn_tls_init_callback(NULL, DLL_THREAD_ATTACH, NULL)` comes right before `main`); `wmain` when the argv copy uses `wcslen` | 0.60-0.65 stripped |
@@ -64,7 +62,7 @@ standard library.
 | D, Nim | argument 2 of `_d_run_main` / the chain `NimMain` > `NimMainInner` > `NimMainModule`, from the C `main` | parent x 0.95 |
 | Delphi | the entry function is the program block (the `begin...end` of the `.dpr`) when it calls `SysInit.@InitExe` (`@InitLib` / `@InitPkg` for libraries and packages); by name: Delphi tools' `SysInit.@InitExe`, the runtime-package import `@Sysinit@@InitExe$qqrpv` or a map file's `@InitExe` | 0.95 |
 | C++Builder (32-bit) | word 6 of the `MODULE_DATA` table that the entry code passes to `__startup` / `__wstartup` (`__startupd` / `__wstartupd` in DLLs): `main` / `wmain` in console programs, `WinMain` / `wWinMain` in GUI programs, `DllEntryPoint` in DLLs (`c0nt.asm`); by name | 0.90 |
-| Go | `main.main` from the Go runtime's function table (pclntab), which every Go binary has, stripped or not; also the call to `main.main` in `runtime.main`. Since Go 1.18 the table holds offsets from `runtime.text`: the runtime's own `moduledata.text` is used when it is found, then the table's textStart, then the text section, and a result whose `main.main` or `runtime.main` is not executable, lies inside another function or disagrees with a function Binary Ninja already names so is dropped (with a note). With cgo (a C `main` from the Go runtime), `main.main` is reported as the program's entry point below that `main` | 0.95 / 0.97 by name |
+| Go | `main.main` from the Go runtime's function table (pclntab), which every Go binary has, stripped or not; also the call to `main.main` in `runtime.main`. Since Go 1.18 the table holds offsets from `runtime.text`: the runtime's own `moduledata.text` is used when it is found, then the table's textStart, then the text section. A result is dropped (with a note) when its `main.main` or `runtime.main` is not executable, lies inside another function or disagrees with a function to which Binary Ninja already gives that name. With cgo (a C `main` from the Go runtime), `main.main` is reported as the program's entry point below that `main` | 0.95 / 0.97 by name |
 
 If the entry function itself is already named `main`, `WinMain`, `DllMain`, `DriverEntry` and so on, it is
 reported as such (0.97). When the entry function only jumps to the start-up code (the incremental-linking thunk
@@ -73,12 +71,14 @@ of a Debug build), the search starts at its target.
 Names are compared after removing import and thunk prefixes (`__imp_`, `j_`), PLT and symbol-version
 suffixes (`@plt`, `@GLIBC_2.34`), x86 decorations (`_WinMain@16`, one extra leading underscore) and Rust
 hashes; Borland/Embarcadero names (`@Sysinit@@InitExe$qqrpv`) are compared as Delphi spells them
-(`SysInit.@InitExe`), ignoring case. When the C runtime's own functions are named (debug symbols, signature libraries), every matching
-step by name raises the confidence; when they are not, the structural rules above apply.
+(`SysInit.@InitExe`), ignoring case. When the C runtime's own functions are named (debug symbols,
+signature libraries), every matching step by name raises the confidence; when they are not, the rules above
+work from the calls and their arguments alone.
 
-How a confidence is computed: the recognizer's base value, plus a little for each runtime function seen by
-name and for an entry function with the expected name, minus a little for each further candidate between
-the anchors, for a window that no terminator closed, and for candidates that could not be fully checked.
+How a confidence is computed: the recognizer's base value, plus 0.03 for each runtime function seen by name
+(at most 0.06) and 0.03 for an entry function with the expected name, minus 0.05 for each further candidate
+between the anchors (at most 0.2), 0.1 for a window that no terminator closed and 0.1 when a candidate could
+not be fully checked.
 When different recognizers point at different functions for the same role, the winner loses 0.2 (0.05 when
 the runner-up is far behind) and the others are listed as alternatives. Results are capped at 0.99.
 
@@ -93,35 +93,26 @@ How the start-up code is read: calls come from Binary Ninja's MLIL, in execution
 values are recovered from constants, Binary Ninja's data flow, copies of parameters and saved registers, a
 call's return value, loads from GOT, literal-pool and IAT slots, and stack addresses. Jump thunks (MSVC
 incremental linking, `j_` stubs) are followed and noted in the evidence; import thunks (`jmp [__imp_x]`)
-keep their address, so a `main` that only jumps to an imported function is still found; a function that is
-itself called `main` (`WinMain`, ...) is not followed into the function it forwards to. ARM Thumb and MIPS
+keep their address, so a `main` that only jumps to an imported function is still found; a function that
+already has an entry name such as `main` or `WinMain` is not followed into the function it forwards to. ARM Thumb and MIPS
 mode bits are removed from code pointers, and a missing function is created with the Thumb platform where
 needed. On 32-bit x86 the words of a data table passed to a call are read too (C++Builder's `MODULE_DATA`).
 
 ## Usage
 
-All commands are in the plugin menu under **Main Finder**. The two "From Current Function" commands and
-**Annotate Current Function As...** work on the current function and are also offered in the right-click
+All commands are in the plugin menu under `Main Finder`. The two "From Current Function" commands and
+`Annotate Current Function As...` work on the current function and are also offered in the right-click
 menu inside a function.
 
-- **Plugins > Main Finder > Find main/WinMain/DllMain and Annotate**: searches from the entry point and
-  annotates the results whose confidence reaches the threshold (see the settings): name, prototype, comment and
-  tag, as one undo step.
-- **Plugins > Main Finder > Find main/WinMain/DllMain (Report Only)**: the same search; nothing in the view or
-  its database changes.
-- **Plugins > Main Finder > Find and Annotate From Current Function**: treats the current function as the
-  start-up code (for example when Binary Ninja's entry point is not the start code) and annotates like the
-  first command.
-- **Plugins > Main Finder > Find From Current Function (Report Only)**: the same, without changes, to check a
-  guess first.
-- **Plugins > Main Finder > Annotate Current Function As...**: asks for a kind (`main`, `WinMain`, `DllMain`,
-  `DriverEntry`, ...) and applies its name, prototype, comment and tag to the current function. Use it for a
-  result listed below the threshold or among the other candidates.
-- **Plugins > Main Finder > Show Last Results**: shows the newest search of this view again, with the same
-  layout as its report: mode, where it started, the threshold split, notes and changes. Annotating searches are
-  saved in the database; report-only searches are kept for the current session only.
-- **Plugins > Main Finder > Export Last Results as JSON...**: saves that search as an `entry-finder/2` JSON
-  document.
+| Command | What it does |
+|---|---|
+| `Plugins > Main Finder > Find main/WinMain/DllMain and Annotate` | Searches from the entry point and annotates the results whose confidence reaches the threshold (see the settings): name, prototype, comment and tag, as one undo step. |
+| `Plugins > Main Finder > Find main/WinMain/DllMain (Report Only)` | The same search; nothing in the view or its database changes. |
+| `Plugins > Main Finder > Find and Annotate From Current Function` | Treats the current function as the start-up code (for example when Binary Ninja's entry point is not the start code) and annotates like the first command. |
+| `Plugins > Main Finder > Find From Current Function (Report Only)` | The same, without changes, to check a guess first. |
+| `Plugins > Main Finder > Annotate Current Function As...` | Asks for a kind such as `main`, `WinMain`, `DllMain` or `DriverEntry` and applies its name, prototype, comment and tag to the current function. Use it for a result listed below the threshold or among the other candidates. |
+| `Plugins > Main Finder > Show Last Results` | Shows the newest search of this view again, with the same layout as its report: mode, where it started, the threshold split, notes and changes. Annotating searches are saved in the database; report-only searches are kept for the current session only. |
+| `Plugins > Main Finder > Export Last Results as JSON...` | Saves that search as an `entry-finder/2` JSON document. |
 
 A search runs as a cancellable background task. When Binary Ninja's initial analysis is still running it
 waits for it first. Only one search runs per view at a time. The Markdown report lists every result with
@@ -133,7 +124,7 @@ clickable addresses, its evidence and the alternatives, the results below the th
 | Setting | Title | Default | Meaning |
 |---|---|---|---|
 | `entry_finder.minConfidence` | Minimum confidence | 0.5 | Results below this confidence are reported but not annotated. |
-| `entry_finder.renameFunctions` | Rename functions | on | Rename found functions (`main`, `WinMain`, `DllMain`, `DriverEntry`, `main.main`, `rust_main`, ...). |
+| `entry_finder.renameFunctions` | Rename functions | on | Rename found functions, for example to `main`, `WinMain`, `DllMain`, `DriverEntry`, `main.main` or `rust_main`. |
 | `entry_finder.applyPrototypes` | Apply prototypes | on | Set the documented prototype. |
 | `entry_finder.addComments` | Add comments | on | Add a function comment with the evidence. |
 | `entry_finder.addTags` | Add tags | on | Add a `Main Finder` function tag (listed in the Tags view). |
@@ -145,29 +136,32 @@ clickable addresses, its evidence and the alternatives, the results below the th
 Annotating commands change the view in a single undo step: the functions the search creates to follow the
 start-up code and the annotation itself. When nothing reaches the threshold, or the search is cancelled, that
 step is reverted: the functions the search created are removed again (the report says which) and nothing is
-annotated. A search that finishes still saves its record in the database for **Show Last Results** (see
-Metadata below), also when it annotated nothing; a cancelled search saves nothing. Report-only commands change
-nothing.
+annotated. A search that finishes still saves its record in the database for `Show Last Results`, also when
+it annotated nothing; a cancelled search saves nothing. Report-only commands change nothing.
 
-- **Names**: only functions with an analysis-generated name (`sub_401000`, or the name Binary Ninja gives an
-  import thunk) are renamed. User, export and debug-information names are kept, and a name that another
-  address already uses is not taken (the report says where it is used).
-- **Prototypes**: only functions without a user type get one. The documented prototype (for example
-  `BOOL __stdcall DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)`) is tried first; when the
-  view's type parser does not know the Windows types, builtin spellings (`void*`, `uint32_t`, ...) are used.
-  Calling conventions are kept only for 32-bit x86 (`WinMain`, `DllMain` and `DriverEntry` are `__stdcall`).
-  Runtime-specific prototypes are used where they differ: rustc's C `main(argc, argv)` and Mach-O's
-  `main(argc, argv, envp, apple)` (also when the entry function is `_main` itself). Rust and D entry points
-  keep their type, since their signatures vary, and so does a Delphi program block (the image entry point).
-- **Comments**: the function comment gets lines starting with `[Main Finder]`; earlier Main Finder lines
-  are replaced, other comment text is kept.
-- **Tags**: a `Main Finder` function tag with the kind, runtime and confidence.
-- **Functions**: when no function exists at a found address in executable memory, a user function is created;
-  an annotating search also creates a user function where a code pointer it must follow has none (inside the
-  same undo step, see above). Report-only searches note such places instead.
-- **Metadata**: annotating searches store their results in the view (`entry_finder.state`, an
-  `entry-finder/2` JSON document) for **Show Last Results**. Results that earlier versions stored under
-  `entry_finder.results` are still shown, and the next annotating search moves them to the new key.
+Only functions with an analysis-generated name (`sub_401000`, or the name Binary Ninja gives an import
+thunk) are renamed. User, export and debug-information names are kept, and a name that another address
+already uses is not taken (the report says where it is used).
+
+Only functions without a user type get a prototype. The documented prototype (for example
+`BOOL __stdcall DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved)`) is tried first; when the
+view's type parser does not know the Windows types, builtin spellings such as `void*` and `uint32_t` are
+used. Calling conventions are kept only for 32-bit x86 (`WinMain`, `DllMain` and `DriverEntry` are
+`__stdcall`). Runtime-specific prototypes are used where they differ: rustc's C `main(argc, argv)` and
+Mach-O's `main(argc, argv, envp, apple)` (also when the entry function is `_main` itself). Rust and D entry
+points keep their type, since their signatures vary, and so does a Delphi program block (the image entry
+point).
+
+The function comment gets lines starting with `[Main Finder]`; earlier Main Finder lines are replaced and
+other comment text is kept. The tag is a `Main Finder` function tag with the kind, runtime and confidence.
+
+When no function exists at a found address in executable memory, a user function is created. An annotating
+search also creates a user function where a code pointer it must follow has none (inside the same undo step,
+see above); report-only searches note such places instead.
+
+Annotating searches store their results in the view (`entry_finder.state`, an `entry-finder/2` JSON
+document) for `Show Last Results`. Results that earlier versions stored under `entry_finder.results` are
+still shown, and the next annotating search moves them to the new key.
 
 ## Scripting
 
@@ -225,7 +219,7 @@ JSON.
 - The search is bounded: at most 128 functions are read per search, 4096 calls per function (200,000 MLIL
   instructions), 32 arguments per call and, where MLIL is unavailable, 4 targets per call site; each step of a recognizer
   follows at most 32 candidates and 8 partial matches. When a cap drops work, the report's notes say so (and
-  the log has a warning for the call-reader caps). The stored record behind **Show Last Results** and the JSON
+  the log has a warning for the call-reader caps). The stored record behind `Show Last Results` and the JSON
   export keeps at most 64 notes and 64 changes; when there are more, its last line says how many were left out.
 - For a mixed-mode .NET image the native entry point named by the CLR header is only reported; the
   recognizers still start at the PE entry point.
@@ -243,8 +237,7 @@ JSON.
   - Go with cgo (a generated pclntab and `moduledata` whose text base differs from the text section), and
     Mach-O `LC_MAIN` headers.
 
-  The addresses, names and data in these views are invented for the tests; the repository contains no binary
-  and nothing taken from one. During development the recognizers were also checked against Binary Ninja 6.0's
+  The addresses, names and data in these views are invented for the tests. During development the recognizers were also checked against Binary Ninja 6.0's
   analyses of programs built with these toolchains; those analyses are not part of the repository.
 
   Not checked against real binaries: Mach-O with `LC_UNIXTHREAD` (crt1, macOS before 10.8), Delphi and
